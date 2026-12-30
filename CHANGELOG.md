@@ -19,9 +19,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `mcp.MCPError`. (MG-001, MG-002)
 - `MCPClient.invoke` no longer checks structured output against the tool's output schema.
   That check took an extra `tools/list` on every call. (MG-001)
-- `TokenEvent`s carry only the answer. Under `ToolMode.JSON`, `ToolMode.PROSE` and with
-  `tool_mode` omitted they used to repeat the model's raw output, envelope included; now they join to
-  `FinalEvent.text`. (FR-006)
+- `TokenEvent`s no longer carry envelope text. Under `ToolMode.JSON`, `ToolMode.PROSE` and
+  with `tool_mode` omitted they used to repeat the model's raw output, envelope included;
+  now they join to `FinalEvent.text`. Under `ToolMode.NATIVE` they are live and can also
+  carry text the model writes before a tool call. (FR-006)
 - `OpenAICompatibleClient.stream` sends `stream_options: {"include_usage": true}`. Pass
   `stream_usage=False` for a server that rejects it. (FR-006)
 

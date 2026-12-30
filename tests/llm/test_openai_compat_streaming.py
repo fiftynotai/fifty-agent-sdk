@@ -212,6 +212,14 @@ async def test_bad_arguments_are_a_malformed_response(
     assert exc.value.context["type"] == "MalformedResponse"
 
 
+async def test_a_call_cut_before_its_arguments_never_runs(httpx_mock: HTTPXMock) -> None:
+    cut = _call(index=0, id="a", name="rm", arguments="")
+    _serve(httpx_mock, _event(cut), _event({}, "length"), DONE)
+    with pytest.raises(LLMError) as exc:
+        await _collect()
+    assert exc.value.context["type"] == "IncompleteToolCall"
+
+
 async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> None:
     body = _serve(httpx_mock, _event({"content": "a"}), _event({"content": "b"}, "stop"), DONE)
     stream = _client().stream(_request())

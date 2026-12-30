@@ -297,7 +297,7 @@ class OpenAIResponsesClient(_OpenAIClient):
                 finish = "content_filter"
             if status == "incomplete":
                 finish = _incomplete_reason(raw)
-        except (AttributeError, TypeError, ValidationError) as e:
+        except (AttributeError, KeyError, TypeError, ValidationError) as e:
             raise LLMError(
                 f"Malformed provider response: {type(e).__name__}",
                 context={"model": model, "type": "MalformedResponse"},
@@ -322,6 +322,11 @@ class OpenAIResponsesClient(_OpenAIClient):
                 raise LLMError(
                     "The output limit was reached inside a tool call.",
                     context={"model": model, "type": "IncompleteToolCall"},
+                )
+            if not item.call_id:
+                raise LLMError(
+                    "The provider sent a tool call without a call_id.",
+                    context={"model": model, "type": "MalformedResponse"},
                 )
         return OpenAICompatibleClient._map_tool_calls(
             [SimpleNamespace(id=item.call_id, function=item) for item in raw], model=model
@@ -371,11 +376,11 @@ def _input_items(messages: list[ChatMessage]) -> list[dict[str, Any]]:
             continue
         calls = msg.tool_calls or []
         ids = [call.id or msg.tool_call_id or "" for call in calls]
-        sent = [i["call_id"] for i in msg.provider_items or () if i["type"] == "function_call"]
+        replay = msg.provider_items or []
+        sent = [i["call_id"] for i in replay if i["type"] == "function_call"]
         # Reasoning with nothing after it is refused, so it is not sent back.
-        replayable = any(i["type"] != "reasoning" for i in msg.provider_items or ())
-        if msg.provider_items and replayable and len(sent) == len(calls):
-            items.extend(_escaped(msg.provider_items))
+        if replay and replay[-1]["type"] != "reasoning" and len(sent) == len(calls):
+            items.extend(_escaped(replay))
             provider_ids.update(zip(ids, sent, strict=True))
             continue
         if msg.content:

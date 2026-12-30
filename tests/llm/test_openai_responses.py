@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 from typing import Any
 
 import httpx2
@@ -236,11 +238,25 @@ def test_history_without_provider_items_is_rebuilt() -> None:
     ]
 
 
-def test_reasoning_with_nothing_after_it_is_not_sent_back() -> None:
-    blank = ChatMessage(role="assistant", content="", provider_items=[REASONING])
+@pytest.mark.parametrize("before", [[], [_function_call()]])
+def test_reasoning_with_nothing_after_it_is_not_sent_back(before: list[Any]) -> None:
+    blank = ChatMessage(role="assistant", content="", provider_items=[*before, REASONING])
     assert _client()._build_body(_request(blank, USER), model=MODEL)["input"] == [
         {"role": "user", "content": "hi"}
     ]
+
+
+def test_items_that_do_not_match_the_turns_calls_are_not_sent_back() -> None:
+    turn = ChatMessage(role="assistant", content="hi", provider_items=[_function_call()])
+    assert _client()._build_body(_request(turn), model=MODEL)["input"] == [
+        {"role": "assistant", "content": "hi"}
+    ]
+
+
+def test_surrogates_in_replayed_items_are_escaped() -> None:
+    turn = ChatMessage(role="assistant", content="", provider_items=[_message("a\ud800")])
+    (item,) = _client()._build_body(_request(turn), model=MODEL)["input"]
+    assert item["content"][0]["text"] == "a\\ud800"
 
 
 # --- response ------------------------------------------------------------------
@@ -328,6 +344,46 @@ async def test_commentary_beside_streamed_text_is_kept(httpx_mock: HTTPXMock, st
     assert text == ("answering\n\nmusing" if stream else "musing\n\nanswering")
 
 
+@both
+async def test_all_text_before_a_tool_call_is_kept(httpx_mock: HTTPXMock, stream: bool) -> None:
+    output = [_message("one"), _message("two", phase="final_answer"), _function_call()]
+    _reply(httpx_mock, _response(*output), stream=stream)
+    assert (await _call(_client(), _request(), stream=stream))[0] == "one\n\ntwo"
+
+
+async def test_a_refusal_is_streamed(httpx_mock: HTTPXMock) -> None:
+    refusal = _message("", content=[{"type": "refusal", "refusal": "I can't"}])
+    _reply(httpx_mock, _response(refusal), stream=True)
+    chunks = [c.message.content async for c in _client().stream(_request())]
+    assert chunks == ["I ", "can't", ""]
+
+
+async def test_replay_can_be_turned_off(httpx_mock: HTTPXMock) -> None:
+    _reply(httpx_mock, _response(REASONING, _message("a")), stream=False)
+    response = await _client(replay_reasoning=False).complete(_request())
+    assert response.message.provider_items is None
+
+
+async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> None:
+    class Body(httpx2.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _events(_response(_message("hello")))
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    body = Body()
+    headers = {"content-type": "text/event-stream"}
+    httpx_mock.add_callback(lambda _: httpx2.Response(200, headers=headers, stream=body))
+    async with aclosing(_client().stream(_request())) as chunks:  # type: ignore[type-var]
+        async for _ in chunks:
+            break
+        assert not body.closed
+    assert body.closed
+
+
 async def test_a_stream_without_deltas_still_gives_the_text(httpx_mock: HTTPXMock) -> None:
     _reply(httpx_mock, _response(_message("hello")), stream=True, deltas=False)
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
@@ -383,6 +439,36 @@ async def test_a_failed_response_raises(
     assert exc.value.context["type"] == type_
     assert exc.value.context["code"] == code
     assert exc.value.context.get("phase") == ("stream" if stream else None)
+
+
+async def test_a_cancelled_response_raises(httpx_mock: HTTPXMock) -> None:
+    _reply(httpx_mock, _response(_message("part"), status="cancelled"), stream=False)
+    with pytest.raises(LLMError) as exc:
+        await _client().complete(_request())
+    assert exc.value.context["type"] == "ResponseFailed"
+
+
+async def test_an_error_while_streaming_names_the_phase(httpx_mock: HTTPXMock) -> None:
+    body = _sse({"type": "response.output_text.delta", "output_index": 0, "delta": "a"})
+    data = b'data: {"error": {"message": "down"}}\n\n'
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body + data)
+    with pytest.raises(LLMError, match="down") as exc:
+        await _call(_client(), _request(), stream=True)
+    assert exc.value.context["phase"] == "stream"
+
+
+@both
+@pytest.mark.parametrize("item", [{}, {"id": "z"}, _function_call(call_id="")])
+async def test_malformed_output_items(httpx_mock: HTTPXMock, stream: bool, item: Any) -> None:
+    body = json.dumps({"type": "response.completed", "response": _response(item)})
+    if stream:
+        headers = {"content-type": "text/event-stream"}
+        httpx_mock.add_response(headers=headers, content=f"data: {body}\n\n".encode())
+    else:
+        httpx_mock.add_response(json=_response(item))
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == "MalformedResponse"
 
 
 @both
@@ -450,7 +536,7 @@ async def test_unreadable_bodies(
 # --- in the loop ---------------------------------------------------------------
 
 
-def _loop(client: OpenAIResponsesClient, *, stream: bool) -> AgentLoop:
+def _loop(client: OpenAIResponsesClient, *, stream: bool, **kwargs: Any) -> AgentLoop:
     registry = Registry()
     registry.register(FakeTool("t"))
     registry.register(FakeTool("u"))
@@ -458,10 +544,9 @@ def _loop(client: OpenAIResponsesClient, *, stream: bool) -> AgentLoop:
         llm=client,
         registry=registry,
         prompts=PromptSections(persona="p"),
-        safety=SafetyConfig(),
         model=MODEL,
-        tool_mode=ToolMode.NATIVE,
         stream=stream,
+        **{"safety": SafetyConfig(), "tool_mode": ToolMode.NATIVE, **kwargs},
     )
 
 
@@ -483,6 +568,29 @@ async def test_a_run_sends_reasoning_back_with_openais_own_ids(
     sent = _bodies(httpx_mock)[2]["input"][2:]
     assert [i for i in sent if i["type"] != "function_call_output"] == first + second
     assert [i["call_id"] for i in sent if i["type"] == "function_call_output"] == ["c1", "c2", "c3"]
+
+
+@pytest.mark.parametrize(
+    ("options", "first"),
+    [
+        ({"tool_mode": ToolMode.JSON}, "not an envelope"),
+        (
+            {"tool_mode": ToolMode.JSON},
+            '{"thought": "t", "action": "tool", "tool_name": "t", "tool_args": {}}',
+        ),
+        ({"safety": SafetyConfig(require_tool_before_final=True)}, "too soon"),
+    ],
+    ids=["parser-retry", "tool-call-as-text", "tool-required"],
+)
+async def test_turns_without_native_calls_keep_their_reasoning(
+    httpx_mock: HTTPXMock, options: dict[str, Any], first: str
+) -> None:
+    turn = [REASONING, _message(first)]
+    _reply(httpx_mock, _response(*turn), stream=False)
+    answer = '{"thought": "t", "action": "final", "answer": "a"}'
+    _reply(httpx_mock, _response(_message(answer)), stream=False)
+    [e async for e in _loop(_client(), stream=False, **options).run([USER])]
+    assert _bodies(httpx_mock)[1]["input"][2:4] == turn
 
 
 async def test_reasoning_without_its_encrypted_form_is_not_sent_back(httpx_mock: HTTPXMock) -> None:

@@ -1059,6 +1059,12 @@ class OpenAICompatibleClient(_OpenAIClient):
                     },
                 )
             if held is not None:
+                if held.finish_reason == "length" and calls.calls and not calls.calls[-1].arguments:
+                    # An empty string would map to `{}` and run the tool.
+                    raise LLMError(
+                        "The output limit was reached inside a tool call.",
+                        context={"model": model, "type": "IncompleteToolCall", "phase": "stream"},
+                    )
                 tool_calls = self._map_stream_tool_calls(calls.calls, model=model)
                 yield held.model_copy(
                     update={

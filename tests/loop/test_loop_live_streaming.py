@@ -133,6 +133,12 @@ async def test_an_answer_that_may_be_rejected_is_not_streamed() -> None:
     assert _tokens(events)[-1] == "Real"
 
 
+async def test_an_answer_is_live_again_once_it_can_no_longer_be_rejected() -> None:
+    llm = FakeLLMClient([make_stream_chunks(["Early"]), make_stream_chunks(["Re", "al"])])
+    events = await _run(_loop(llm, safety=SafetyConfig(require_tool_before_final=True)))
+    assert [e.event_type for e in events] == ["token", "token", "thought", "final"]
+
+
 async def test_a_failure_mid_answer_ends_with_the_fallback() -> None:
     async def body() -> AsyncIterator[ChatResponse]:
         yield make_stream_chunks(["Par", "x"])[0]
