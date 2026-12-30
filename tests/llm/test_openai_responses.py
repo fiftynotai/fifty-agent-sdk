@@ -1,0 +1,479 @@
+"""The Responses API client, on the real ``openai`` client over mocked HTTP (FR-005)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx2
+import pytest
+from pytest_httpx import HTTPXMock
+
+from fifty_agent_sdk import (
+    AgentEvent,
+    AgentLoop,
+    FinalEvent,
+    LLMClient,
+    OpenAIResponsesClient,
+    Registry,
+    SafetyConfig,
+    TokenEvent,
+    ToolMode,
+)
+from fifty_agent_sdk.errors import LLMError
+from fifty_agent_sdk.llm.types import ChatMessage, ChatRequest, ChatResponse, ToolCall
+from fifty_agent_sdk.prompts import PromptSections
+from tests.loop.conftest import FakeTool
+
+BASE = "https://example.com/v1"
+MODEL = "gpt-6.2-sol"
+USER = ChatMessage(role="user", content="hi")
+
+REASONING = {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "secret"}
+
+
+def _message(text: str, *, phase: str | None = None, **fields: Any) -> dict[str, Any]:
+    part = {"type": "output_text", "text": text, "annotations": []}
+    item = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed"}
+    return {**item, "content": [part], **({"phase": phase} if phase else {}), **fields}
+
+
+def _function_call(
+    call_id: str = "call_1", name: str = "t", arguments: str = "{}", **f: Any
+) -> Any:
+    item = {"id": f"fc_{call_id}", "type": "function_call", "call_id": call_id, "name": name}
+    return {**item, "arguments": arguments, "status": "completed", **f}
+
+
+def _response(*output: Any, status: str = "completed", **fields: Any) -> dict[str, Any]:
+    return {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "model": MODEL,
+        "status": status,
+        "output": list(output),
+        "error": None,
+        "incomplete_details": None,
+        "usage": {
+            "input_tokens": 3,
+            "output_tokens": 4,
+            "total_tokens": 7,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens_details": {"reasoning_tokens": 1},
+        },
+        **fields,
+    }
+
+
+def _sse(*events: dict[str, Any]) -> bytes:
+    return b"".join(
+        f"event: {e['type']}\ndata: {json.dumps({'sequence_number': n, **e})}\n\n".encode()
+        for n, e in enumerate(events)
+    )
+
+
+def _events(response: dict[str, Any], *, deltas: bool = True) -> bytes:
+    """The events OpenAI sends for ``response``, each text split in two."""
+    events: list[dict[str, Any]] = [
+        {"type": "response.created", "response": {**response, "output": []}}
+    ]
+    for index, item in enumerate(response["output"]):
+        events.append({"type": "response.output_item.added", "output_index": index, "item": item})
+        for part in item.get("content", []) if deltas and item["type"] == "message" else []:
+            text = part.get("text") or part.get("refusal")
+            kind = "output_text" if "text" in part else "refusal"
+            for piece in (text[:2], text[2:]):
+                delta = {"output_index": index, "content_index": 0, "item_id": "m", "delta": piece}
+                events.append({"type": f"response.{kind}.delta", **delta})
+        events.append({"type": "response.output_item.done", "output_index": index, "item": item})
+    events.append({"type": f"response.{response['status']}", "response": response})
+    return _sse(*events)
+
+
+def _reply(mock: HTTPXMock, response: dict[str, Any], *, stream: bool, **kwargs: Any) -> None:
+    if stream:
+        mock.add_response(
+            headers={"content-type": "text/event-stream"}, content=_events(response, **kwargs)
+        )
+    else:
+        mock.add_response(json=response)
+
+
+def _client(**kwargs: Any) -> OpenAIResponsesClient:
+    return OpenAIResponsesClient(api_key="k", base_url=BASE, max_retries=0, **kwargs)
+
+
+def _request(*messages: ChatMessage, **kwargs: Any) -> ChatRequest:
+    return ChatRequest(messages=list(messages) or [USER], **{"model": MODEL, **kwargs})
+
+
+async def _call(
+    client: OpenAIResponsesClient, request: ChatRequest, *, stream: bool
+) -> tuple[str, ChatResponse]:
+    """All the text, and the response (its last chunk when streamed)."""
+    if not stream:
+        response = await client.complete(request)
+        return response.message.content, response
+    chunks = [chunk async for chunk in client.stream(request)]
+    assert all(c.finish_reason == "in_progress" for c in chunks[:-1])
+    return "".join(c.message.content for c in chunks), chunks[-1]
+
+
+def _bodies(mock: HTTPXMock) -> list[dict[str, Any]]:
+    return [json.loads(r.content) for r in mock.get_requests()]
+
+
+both = pytest.mark.parametrize("stream", [False, True])
+
+
+def test_it_is_an_llm_client() -> None:
+    assert isinstance(_client(), LLMClient)
+
+
+# --- request -------------------------------------------------------------------
+
+
+async def test_every_request_field_is_translated(httpx_mock: HTTPXMock) -> None:
+    _reply(httpx_mock, _response(_message("ok")), stream=False)
+    schema = {"type": "object", "properties": {"q": {"type": "string"}}}
+    await _client().complete(
+        _request(
+            ChatMessage(role="system", content="be brief"),
+            USER,
+            max_tokens=50,
+            reasoning_effort="high",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "out", "schema": schema, "strict": True},
+            },
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "t", "description": "d", "parameters": schema},
+                },
+                {"type": "web_search"},
+            ],
+            tool_choice={"type": "function", "function": {"name": "t"}},
+        )
+    )
+    request = httpx_mock.get_requests()[0]
+    assert str(request.url) == f"{BASE}/responses"
+    assert _bodies(httpx_mock)[0] == {
+        "model": MODEL,
+        "input": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}],
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "max_output_tokens": 50,
+        "reasoning": {"effort": "high"},
+        "text": {
+            "format": {"type": "json_schema", "name": "out", "schema": schema, "strict": True}
+        },
+        "tools": [
+            {
+                "type": "function",
+                "strict": False,
+                "name": "t",
+                "description": "d",
+                "parameters": schema,
+            },
+            {"type": "web_search"},
+        ],
+        "tool_choice": {"type": "function", "name": "t"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "fields", "expected"),
+    [
+        (MODEL, {}, None),
+        ("gpt-5.4", {}, None),
+        (MODEL, {"temperature": 0.0}, 0.0),
+        ("local-model", {}, 0.0),
+        ("local-model", {"temperature": None}, None),
+    ],
+)
+def test_temperature(model: str, fields: dict[str, Any], expected: float | None) -> None:
+    body = _client()._build_body(_request(model=model, **fields), model=model)
+    assert body.get("temperature") == expected
+
+
+@pytest.mark.parametrize(
+    ("model", "option", "asked"),
+    [
+        (MODEL, None, True),
+        ("my-deployment", None, False),
+        ("my-deployment", True, True),
+        (MODEL, False, False),
+    ],
+)
+def test_when_encrypted_reasoning_is_asked_for(
+    model: str, option: bool | None, asked: bool
+) -> None:
+    body = _client(replay_reasoning=option)._build_body(_request(model=model), model=model)
+    assert ("include" in body) is asked
+
+
+def test_history_without_provider_items_is_rebuilt() -> None:
+    """Calls from another client, single (id on the message) and several (id on each)."""
+    body = _client()._build_body(
+        _request(
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_call_id="a",
+                tool_calls=[ToolCall(name="t", args={"x": 1})],
+            ),
+            ChatMessage(role="tool", content="r", tool_call_id="a", name="t"),
+            ChatMessage(role="assistant", content="ok \ud800"),
+        ),
+        model=MODEL,
+    )
+    assert body["input"] == [
+        {"type": "function_call", "call_id": "a", "name": "t", "arguments": '{"x": 1}'},
+        {"type": "function_call_output", "call_id": "a", "output": "r"},
+        {"role": "assistant", "content": "ok \\ud800"},
+    ]
+
+
+# --- response ------------------------------------------------------------------
+
+
+@both
+@pytest.mark.parametrize(
+    ("response", "text", "finish"),
+    [
+        (_response(REASONING, _message("hello")), "hello", "stop"),
+        (_response(_message("one"), _message("two")), "one\n\ntwo", "stop"),
+        (
+            _response(
+                _message("musing", phase="commentary"), _message("yes", phase="final_answer")
+            ),
+            "yes",
+            "stop",
+        ),
+        (
+            _response(
+                _message("", content=[{"type": "refusal", "refusal": "I can't"}]),
+            ),
+            "I can't",
+            "content_filter",
+        ),
+        (
+            _response(
+                _message("cut"),
+                status="incomplete",
+                incomplete_details={"reason": "max_output_tokens"},
+            ),
+            "cut",
+            "length",
+        ),
+        (
+            _response(
+                _message("cut"),
+                status="incomplete",
+                incomplete_details={"reason": "content_filter"},
+            ),
+            "cut",
+            "content_filter",
+        ),
+    ],
+    ids=["text", "two-messages", "commentary", "refusal", "length", "filtered"],
+)
+async def test_text_and_finish_reason(
+    httpx_mock: HTTPXMock, stream: bool, response: dict[str, Any], text: str, finish: str
+) -> None:
+    _reply(httpx_mock, response, stream=stream)
+    got, last = await _call(_client(), _request(), stream=stream)
+    assert got == text
+    assert last.finish_reason == finish
+    assert last.usage.model_dump() == {
+        "prompt_tokens": 3,
+        "completion_tokens": 4,
+        "total_tokens": 7,
+    }
+
+
+@both
+async def test_tool_calls_and_the_commentary_before_them(
+    httpx_mock: HTTPXMock, stream: bool
+) -> None:
+    calls = [_function_call("c1", arguments='{"x": 1}'), _function_call("c2", "u")]
+    _reply(
+        httpx_mock,
+        _response(REASONING, _message("Looking", phase="commentary"), *calls),
+        stream=stream,
+    )
+    text, last = await _call(_client(), _request(), stream=stream)
+    assert text == "Looking"
+    assert last.finish_reason == "tool_calls"
+    assert last.message.tool_calls == [
+        ToolCall(name="t", args={"x": 1}),
+        ToolCall(name="u", args={}),
+    ]
+
+
+async def test_a_stream_without_deltas_still_gives_the_text(httpx_mock: HTTPXMock) -> None:
+    _reply(httpx_mock, _response(_message("hello")), stream=True, deltas=False)
+    assert (await _call(_client(), _request(), stream=True))[0] == "hello"
+
+
+async def test_output_missing_from_the_last_event_comes_from_the_items(
+    httpx_mock: HTTPXMock,
+) -> None:
+    body = _sse(
+        {"type": "response.output_item.done", "output_index": 0, "item": _function_call()},
+        {"type": "response.completed", "response": _response()},
+    )
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
+    _, last = await _call(_client(), _request(), stream=True)
+    assert last.message.tool_calls == [ToolCall(name="t", args={})]
+
+
+# --- errors --------------------------------------------------------------------
+
+
+@both
+@pytest.mark.parametrize(
+    ("status", "error", "type_"),
+    [
+        (400, {"message": "bad", "code": "x"}, "BadRequestError"),
+        (400, {"message": "too long", "code": "context_length_exceeded"}, "ContextLengthExceeded"),
+        (429, {"message": "slow down"}, "RateLimitError"),
+    ],
+)
+async def test_http_errors(
+    httpx_mock: HTTPXMock, stream: bool, status: int, error: dict[str, Any], type_: str
+) -> None:
+    httpx_mock.add_response(status_code=status, json={"error": error})
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == type_
+    assert exc.value.context["model"] == MODEL
+    assert error["message"] in exc.value.message
+
+
+@both
+@pytest.mark.parametrize(
+    ("code", "type_"),
+    [("server_error", "ResponseFailed"), ("context_length_exceeded", "ContextLengthExceeded")],
+)
+async def test_a_failed_response_raises(
+    httpx_mock: HTTPXMock, stream: bool, code: str, type_: str
+) -> None:
+    failed = _response(status="failed", error={"code": code, "message": "it broke"})
+    _reply(httpx_mock, failed, stream=stream)
+    with pytest.raises(LLMError, match="it broke") as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == type_
+    assert exc.value.context["code"] == code
+
+
+@both
+async def test_connection_errors(httpx_mock: HTTPXMock, stream: bool) -> None:
+    httpx_mock.add_exception(httpx2.ConnectError("no route"))
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == "APIConnectionError"
+
+
+@both
+async def test_a_call_cut_by_the_output_limit_never_runs(
+    httpx_mock: HTTPXMock, stream: bool
+) -> None:
+    cut = _response(
+        _function_call(status="incomplete"),
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    _reply(httpx_mock, cut, stream=stream)
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == "IncompleteToolCall"
+
+
+@both
+@pytest.mark.parametrize("arguments", ['{"x"', "[]", "[" * 100])
+async def test_bad_tool_arguments(httpx_mock: HTTPXMock, stream: bool, arguments: str) -> None:
+    _reply(httpx_mock, _response(_function_call(arguments=arguments)), stream=stream)
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    assert exc.value.context["type"] == "MalformedResponse"
+
+
+@pytest.mark.parametrize(
+    ("stream", "content_type", "body", "type_"),
+    [
+        (False, "text/plain", b"upstream busy", "NonJsonProviderBody"),
+        (False, "application/json", b"not json", "NonJsonProviderBody"),
+        (False, "application/json", b'{"a": "\xff"}', "UndecodableProviderBody"),
+        (False, "application/json", b"{}", "MalformedResponse"),
+        (True, "text/plain", b"upstream busy", "NonStreamProviderBody"),
+        (True, "text/event-stream", b"data: nope\n\n", "NonJsonProviderBody"),
+        (True, "text/event-stream", b"", "IncompleteStream"),
+        (True, "text/event-stream", _sse({"type": "error", "message": "x", "code": "y"}), None),
+    ],
+)
+async def test_unreadable_bodies(
+    httpx_mock: HTTPXMock, stream: bool, content_type: str, body: bytes, type_: str | None
+) -> None:
+    httpx_mock.add_response(headers={"content-type": content_type}, content=body)
+    with pytest.raises(LLMError) as exc:
+        await _call(_client(), _request(), stream=stream)
+    if type_ is not None:
+        assert exc.value.context["type"] == type_
+
+
+# --- in the loop ---------------------------------------------------------------
+
+
+def _loop(client: OpenAIResponsesClient, *, stream: bool) -> AgentLoop:
+    registry = Registry()
+    registry.register(FakeTool("t"))
+    registry.register(FakeTool("u"))
+    return AgentLoop(
+        llm=client,
+        registry=registry,
+        prompts=PromptSections(persona="p"),
+        safety=SafetyConfig(),
+        model=MODEL,
+        tool_mode=ToolMode.NATIVE,
+        stream=stream,
+    )
+
+
+@both
+async def test_a_run_sends_reasoning_back_with_openais_own_ids(
+    httpx_mock: HTTPXMock, stream: bool
+) -> None:
+    later = {**REASONING, "id": "rs_2", "encrypted_content": "secret 2"}
+    first = [REASONING, _function_call("c1")]
+    second = [later, _function_call("c2"), _function_call("c3", "u")]
+    for response in (_response(*first), _response(*second), _response(_message("done"))):
+        _reply(httpx_mock, response, stream=stream)
+
+    events: list[AgentEvent] = [e async for e in _loop(_client(), stream=stream).run([USER])]
+
+    assert isinstance(events[-1], FinalEvent) and events[-1].text == "done"
+    tokens = [e.text for e in events if isinstance(e, TokenEvent)]
+    assert tokens == (["do", "ne"] if stream else [])
+    sent = _bodies(httpx_mock)[2]["input"][2:]
+    assert [i for i in sent if i["type"] != "function_call_output"] == first + second
+    assert [i["call_id"] for i in sent if i["type"] == "function_call_output"] == ["c1", "c2", "c3"]
+
+
+async def test_reasoning_without_its_encrypted_form_is_not_sent_back(httpx_mock: HTTPXMock) -> None:
+    bare = {k: v for k, v in REASONING.items() if k != "encrypted_content"}
+    _reply(httpx_mock, _response(bare, _function_call("c1")), stream=False)
+    _reply(httpx_mock, _response(_message("done")), stream=False)
+    [e async for e in _loop(_client(), stream=False).run([USER])]
+    call, output = _bodies(httpx_mock)[1]["input"][2:]
+    assert call["type"] == "function_call" and "id" not in call
+    assert call["call_id"] == output["call_id"] != "c1"
+
+
+def test_provider_items_are_never_stored() -> None:
+    message = ChatMessage(role="assistant", content="a", provider_items=[REASONING])
+    assert "provider_items" not in message.model_dump_json()
+    assert "secret" not in repr(message)
+    assert message.model_copy().provider_items == [REASONING]

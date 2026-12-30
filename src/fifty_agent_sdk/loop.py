@@ -639,6 +639,7 @@ class _StreamedReply:
         self._last: ChatResponse | None = None
         self._usage: Usage | None = None
         self._tool_calls: list[ToolCall] | None = None
+        self._provider_items: list[dict[str, Any]] | None = None
 
     async def read(self, chunks: AsyncIterator[ChatResponse]) -> AsyncGenerator[str]:
         """Yield each non-empty delta, up to the chunk with a finish reason.
@@ -652,6 +653,8 @@ class _StreamedReply:
                     self._usage = chunk.usage
                 if chunk.message.tool_calls:
                     self._tool_calls = chunk.message.tool_calls
+                if chunk.message.provider_items:
+                    self._provider_items = chunk.message.provider_items
                 if chunk.message.content:
                     self.deltas.append(chunk.message.content)
                     yield chunk.message.content
@@ -670,7 +673,10 @@ class _StreamedReply:
         """
         return ChatResponse(
             message=ChatMessage(
-                role="assistant", content="".join(self.deltas), tool_calls=self._tool_calls
+                role="assistant",
+                content="".join(self.deltas),
+                tool_calls=self._tool_calls,
+                provider_items=self._provider_items,
             ),
             usage=self._usage or Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
             finish_reason=self._last.finish_reason if self._last is not None else "in_progress",
@@ -1433,7 +1439,13 @@ class AgentLoop:
                         # and some backends reject an empty assistant
                         # message). Legacy always echoes, as in 1.7.0.
                         if self._echo_blank_retry or completion.strip():
-                            working.append(ChatMessage(role="assistant", content=completion))
+                            working.append(
+                                ChatMessage(
+                                    role="assistant",
+                                    content=completion,
+                                    provider_items=response.message.provider_items,
+                                )
+                            )
                         # FR-001 D11 (AC-6): the mode-appropriate reminder.
                         # Legacy resolves this to `safety.parser_retry_reminder`.
                         working.append(
@@ -1498,7 +1510,13 @@ class AgentLoop:
                         iteration=iteration,
                         run_id=run_id,
                     )
-                    working.append(ChatMessage(role="assistant", content=completion))
+                    working.append(
+                        ChatMessage(
+                            role="assistant",
+                            content=completion,
+                            provider_items=response.message.provider_items,
+                        )
+                    )
                     working.append(
                         ChatMessage(
                             role="user",
@@ -1627,6 +1645,7 @@ class AgentLoop:
                             ToolCall(name=tc.name, args=dict(tc.args), id=cid)
                             for tc, cid in zip(calls, call_ids, strict=True)
                         ],
+                        provider_items=response.message.provider_items,
                     )
                 )
 
@@ -1972,10 +1991,17 @@ class AgentLoop:
                                 args=dict(parsed.tool_call.args),
                             )
                         ],
+                        provider_items=response.message.provider_items,
                     )
                 )
             else:
-                working.append(ChatMessage(role="assistant", content=completion))
+                working.append(
+                    ChatMessage(
+                        role="assistant",
+                        content=completion,
+                        provider_items=response.message.provider_items,
+                    )
+                )
 
             # BR-036: a tool is being dispatched this run, so a later `final`
             # is now grounded (from the loop's structural view) and must NOT

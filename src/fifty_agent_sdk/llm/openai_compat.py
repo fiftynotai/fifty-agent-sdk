@@ -261,7 +261,7 @@ import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from types import SimpleNamespace, TracebackType
-from typing import Any, Literal, TypeGuard, get_args
+from typing import Any, Literal, Self, TypeGuard, get_args
 
 import httpx2
 import structlog
@@ -534,6 +534,43 @@ def _media_type(content_type: str | None) -> str:
     return content_type.split(";", 1)[0].strip().casefold()
 
 
+def _decode_body(raw_response: Any, *, model: str) -> Any:  # noqa: ANN401 - SDK shape is opaque
+    """Decode a raw ``openai`` response, reporting a body it cannot decode as an ``LLMError``."""
+    # The decode step (`parse()`) decodes the provider's bytes and
+    # builds the openai model from them; it encodes nothing, so a
+    # ValueError or RecursionError from it is reported as a body the
+    # client could not decode. The order is load-bearing:
+    # JSONDecodeError (a ValueError) first.
+    try:
+        return raw_response.parse()
+    except json.JSONDecodeError as e:
+        # BR-021: a 200 labelled JSON whose text is not JSON. `e.doc` is
+        # the decoded body.
+        raise _provider_body_error(
+            e.doc,
+            model=model,
+            type_="NonJsonProviderBody",
+            prefix=_NON_JSON_BODY_PREFIX,
+        ) from e
+    except (ValueError, RecursionError) as e:
+        # BR-023: a 200 that the client could not decode: not valid
+        # UTF-8 (UnicodeDecodeError), an integer literal over the
+        # interpreter's digit limit (bare ValueError) or nested past the
+        # decoder (RecursionError). `decode_error` names the exception
+        # class; its text is not parsed (coding_guidelines §3). The
+        # quote is the body's bytes read as UTF-8 with invalid bytes as
+        # U+FFFD, whatever `charset` the Content-Type names: httpx2's
+        # `.text` decodes with that charset and can itself raise (for
+        # example `charset=utf-16` or `charset=hex`; BR-023 round 2).
+        raise _provider_body_error(
+            raw_response.http_response.content.decode("utf-8", "replace"),
+            model=model,
+            type_="UndecodableProviderBody",
+            prefix=_UNDECODABLE_BODY_PREFIX,
+            extra={"decode_error": type(e).__name__},
+        ) from e
+
+
 @dataclass
 class _StreamedToolCall:
     """One tool call being assembled from stream fragments."""
@@ -599,12 +636,85 @@ async def _close_stream(stream: object) -> None:
         _log.debug("stream_close_failed", error_type=type(e).__name__)
 
 
-class OpenAICompatibleClient:
+class _OpenAIClient:
+    """What the two ``openai``-backed clients share: construction and closing."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None,
+        model: str | None,
+        timeout: float,
+        max_retries: int,
+        http_client: httpx2.AsyncClient | None,
+    ) -> None:
+        kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "timeout": timeout,
+            "max_retries": max_retries,
+        }
+        if base_url is not None:
+            kwargs["base_url"] = base_url
+        if http_client is not None:
+            kwargs["http_client"] = http_client
+        self._client = AsyncOpenAI(**kwargs)
+        self._default_model = model
+        # Ownership discipline mirrors MCPClient: an injected http_client is
+        # the caller's to close; only the client built here is closed by
+        # aclose(). (`AsyncOpenAI.close()` closes the underlying HTTP client
+        # unconditionally, so it must only be called on the owned path.)
+        self._owns_client = http_client is None
+        self._closed = False
+
+    async def aclose(self) -> None:
+        """Close the underlying ``openai`` client and its connection pool.
+
+        Only an OWNED client is closed: when ``http_client`` was injected at
+        construction, its lifecycle belongs to the caller and ``aclose()``
+        leaves it open. Idempotent: a second ``aclose()`` is a no-op and does
+        NOT raise. The client MUST NOT be used after ``aclose()`` returns.
+        """
+        if self._closed:
+            return
+        if self._owns_client:
+            await self._client.close()
+        self._closed = True
+
+    async def __aenter__(self) -> Self:
+        """Enter the async context manager, returning ``self``."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        """Exit the async context manager, closing via :meth:`aclose`."""
+        await self.aclose()
+
+    def _model_for(self, request: ChatRequest) -> str:
+        """The model to call: the request's, else the client's default."""
+        model = request.model or self._default_model
+        if not model:
+            raise LLMError(
+                "No model specified: pass `model` to ChatRequest or set a default on the client.",
+                context={"request_model": request.model, "client_default": self._default_model},
+            )
+        return model
+
+
+class OpenAICompatibleClient(_OpenAIClient):
     """:class:`LLMClient` implementation backed by the ``openai`` Python SDK.
 
     Works against any OpenAI-compatible ``/v1/chat/completions`` endpoint.
     Provider variation is absorbed by ``base_url`` — the same client class
-    drives OpenAI itself, GDC, and local OSS servers.
+    drives OpenAI itself, GDC, and local OSS servers. OpenAI's own models from
+    GPT-5.4 on call tools here only with ``reasoning_effort="none"``, and some
+    not at all: use
+    :class:`~fifty_agent_sdk.llm.openai_responses.OpenAIResponsesClient` for
+    them (FR-005).
 
     Async context management
         The client is an async context manager: ``async with
@@ -667,52 +777,16 @@ class OpenAICompatibleClient:
                 f"max_tokens_param must be one of {get_args(_MaxTokensParam)} or None; "
                 f"got {max_tokens_param!r}"
             )
-        kwargs: dict[str, Any] = {
-            "api_key": api_key,
-            "timeout": timeout,
-            "max_retries": max_retries,
-        }
-        if base_url is not None:
-            kwargs["base_url"] = base_url
-        if http_client is not None:
-            kwargs["http_client"] = http_client
-        self._client = AsyncOpenAI(**kwargs)
-        self._default_model = model
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            timeout=timeout,
+            max_retries=max_retries,
+            http_client=http_client,
+        )
         self._max_tokens_param = max_tokens_param
         self._stream_usage = stream_usage
-        # Ownership discipline mirrors MCPClient: an injected http_client is
-        # the caller's to close; only the client built here is closed by
-        # aclose(). (`AsyncOpenAI.close()` closes the underlying HTTP client
-        # unconditionally, so it must only be called on the owned path.)
-        self._owns_client = http_client is None
-        self._closed = False
-
-    async def aclose(self) -> None:
-        """Close the underlying ``openai`` client and its connection pool.
-
-        Only an OWNED client is closed: when ``http_client`` was injected at
-        construction, its lifecycle belongs to the caller and ``aclose()``
-        leaves it open. Idempotent: a second ``aclose()`` is a no-op and does
-        NOT raise. The client MUST NOT be used after ``aclose()`` returns.
-        """
-        if self._closed:
-            return
-        if self._owns_client:
-            await self._client.close()
-        self._closed = True
-
-    async def __aenter__(self) -> OpenAICompatibleClient:
-        """Enter the async context manager, returning ``self``."""
-        return self
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        """Exit the async context manager, closing via :meth:`aclose`."""
-        await self.aclose()
 
     async def complete(self, request: ChatRequest) -> ChatResponse:
         """Run a single non-streaming completion.
@@ -751,12 +825,7 @@ class OpenAICompatibleClient:
                 the model writes are escaped since BR-024; see the module
                 docstring.
         """
-        model = request.model or self._default_model
-        if not model:
-            raise LLMError(
-                "No model specified: pass `model` to ChatRequest or set a default on the client.",
-                context={"request_model": request.model, "client_default": self._default_model},
-            )
+        model = self._model_for(request)
         body = self._build_body(request, model=model, stream=False)
         try:
             # BR-023: two steps, so that each `except` arm sees only one of
@@ -770,39 +839,7 @@ class OpenAICompatibleClient:
             # httpx2 raises it for a non-ASCII API key, and neither is a
             # provider body (BR-021 D9; BR-022 and BR-024 added no arm).
             raw_response = await self._client.chat.completions.with_raw_response.create(**body)
-            # The decode step (`parse()`) decodes the provider's bytes and
-            # builds the openai model from them; it encodes nothing, so a
-            # ValueError or RecursionError from it is reported as a body the
-            # client could not decode. The order is load-bearing:
-            # JSONDecodeError (a ValueError) first.
-            try:
-                raw = raw_response.parse()
-            except json.JSONDecodeError as e:
-                # BR-021: a 200 labelled JSON whose text is not JSON. `e.doc` is
-                # the decoded body.
-                raise _provider_body_error(
-                    e.doc,
-                    model=model,
-                    type_="NonJsonProviderBody",
-                    prefix=_NON_JSON_BODY_PREFIX,
-                ) from e
-            except (ValueError, RecursionError) as e:
-                # BR-023: a 200 that the client could not decode: not valid
-                # UTF-8 (UnicodeDecodeError), an integer literal over the
-                # interpreter's digit limit (bare ValueError) or nested past the
-                # decoder (RecursionError). `decode_error` names the exception
-                # class; its text is not parsed (coding_guidelines §3). The
-                # quote is the body's bytes read as UTF-8 with invalid bytes as
-                # U+FFFD, whatever `charset` the Content-Type names: httpx2's
-                # `.text` decodes with that charset and can itself raise (for
-                # example `charset=utf-16` or `charset=hex`; BR-023 round 2).
-                raise _provider_body_error(
-                    raw_response.http_response.content.decode("utf-8", "replace"),
-                    model=model,
-                    type_="UndecodableProviderBody",
-                    prefix=_UNDECODABLE_BODY_PREFIX,
-                    extra={"decode_error": type(e).__name__},
-                ) from e
+            raw = _decode_body(raw_response, model=model)
         except APITimeoutError as e:
             raise LLMError(
                 str(e),
@@ -895,12 +932,7 @@ class OpenAICompatibleClient:
             UnicodeEncodeError: Not wrapped, as for :meth:`complete`: the
                 request could not be encoded, and nothing was sent.
         """
-        model = request.model or self._default_model
-        if not model:
-            raise LLMError(
-                "No model specified: pass `model` to ChatRequest or set a default on the client.",
-                context={"request_model": request.model, "client_default": self._default_model},
-            )
+        model = self._model_for(request)
         body = self._build_body(request, model=model, stream=True)
         try:
             stream = await self._client.chat.completions.create(**body)

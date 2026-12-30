@@ -67,6 +67,11 @@ class ChatMessage(BaseModel):
             ``role="tool"`` reply (keyed by ``tool_call_id``) pairs correctly.
             An assistant turn carrying only tool calls may have
             ``content=""``.
+        provider_items: The provider's own form of an assistant turn, for a
+            client that must send it back unchanged: OpenAI's reasoning items
+            (FR-005). The loop copies it onto the turn it replays, so it lasts
+            for one run. It is left out of ``model_dump`` output, so no state
+            store saves it, and other clients ignore it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -76,6 +81,7 @@ class ChatMessage(BaseModel):
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] | None = None
+    provider_items: list[dict[str, Any]] | None = Field(default=None, exclude=True, repr=False)
 
 
 class ToolCall(BaseModel):
