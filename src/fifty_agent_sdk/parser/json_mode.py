@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -126,6 +127,53 @@ def _strip_code_fences(text: str) -> str | None:
     if open_idx == -1 or close_idx == -1 or close_idx < open_idx:
         return None
     return candidate[open_idx : close_idx + 1]
+
+
+_MAX_OBJECT_STARTS: Final[int] = 8
+"""How many opening braces :func:`_find_object` tries, which bounds its cost."""
+
+_DECODER: Final = json.JSONDecoder()
+
+
+def _find_object(
+    text: str, max_depth: int, accept: Callable[[dict[str, Any]], bool]
+) -> dict[str, Any] | None:
+    """Return the JSON object in ``text`` that ``accept`` approves, or ``None``.
+
+    Decodes from an opening brace to wherever that object really ends, so a
+    code fence inside one of its strings does not cut it short (BR-033). Runs
+    only after :func:`_strip_code_fences` found nothing usable. An object
+    followed by another opening brace is refused, because the text may then
+    hold a second, conflicting object.
+
+    Args:
+        text: The text to search.
+        max_depth: Deepest nesting to decode (BR-019).
+        accept: Whether a decoded object is the wanted one.
+    """
+    start = text.find("{")
+    for _attempt in range(_MAX_OBJECT_STARTS):
+        if start == -1 or json_nesting_exceeds(text[start:], max_depth):
+            return None
+        end = start + 1
+        try:
+            decoded, end = _DECODER.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if accept(decoded):
+                return decoded if "{" not in text[end:] else None
+        start = text.find("{", end)
+    return None
+
+
+def _is_envelope(raw: object) -> bool:
+    """Whether ``raw`` matches the envelope schema."""
+    try:
+        _RawEnvelope.model_validate(raw)
+    except ValidationError:
+        return False
+    return True
 
 
 class JsonModeParser:
@@ -244,6 +292,28 @@ class JsonModeParser:
             return self._recover(completion, first_err)
 
     def _recover(self, completion: str, first_err: ValueError | None) -> Any:
+        """Run the recovery pass, then look for a whole envelope it cut short.
+
+        The fence rule takes the first fenced block, which can be a code block
+        inside the envelope's own ``answer``. When it yields no envelope,
+        :func:`_find_object` decodes from the opening brace instead (BR-033).
+        If that finds nothing either, the first pass's result or error stands.
+        """
+        try:
+            recovered = self._recover_candidate(completion, first_err)
+        except ParserError as exc:
+            if isinstance(exc.__cause__, RecursionError):
+                raise
+            found = _find_object(completion, _MAX_ENVELOPE_DEPTH, _is_envelope)
+            if found is None:
+                raise
+            return found
+        if _is_envelope(recovered):
+            return recovered
+        found = _find_object(completion, _MAX_ENVELOPE_DEPTH, _is_envelope)
+        return recovered if found is None else found
+
+    def _recover_candidate(self, completion: str, first_err: ValueError | None) -> Any:
         """Run the one fence/brace recovery pass of :meth:`_load_json`.
 
         Args:

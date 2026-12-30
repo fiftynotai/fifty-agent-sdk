@@ -24,7 +24,7 @@ from fifty_agent_sdk._json_depth import MAX_TOOL_ARGS_DEPTH, json_nesting_exceed
 from fifty_agent_sdk.errors import ParserError
 from fifty_agent_sdk.llm.types import ToolCall
 from fifty_agent_sdk.parser.base import FinalAnswer, ParseResult, ThoughtAction
-from fifty_agent_sdk.parser.json_mode import _strip_code_fences
+from fifty_agent_sdk.parser.json_mode import _find_object, _strip_code_fences
 
 _MAX_EXCERPT: Final[int] = 200
 """Maximum length of ``completion_excerpt`` in :class:`ParserError` context."""
@@ -43,34 +43,80 @@ def _depth_error(completion: str) -> ParserError:
     )
 
 
-_TOOL_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*Thought:\s*(?P<thought>.*?)\s*"
-    r"Action:\s*(?P<tool>[^\n]+?)\s*\n\s*"
-    r"Action\s+Input:\s*(?P<args>.*?)\s*$",
-    re.IGNORECASE | re.DOTALL,
-)
-"""Matches the tool-call form: ``Thought: ... Action: ... Action Input: ...``.
+_THOUGHT_RE: Final[re.Pattern[str]] = re.compile(r"\s*Thought:", re.IGNORECASE)
+_ACTION_RE: Final[re.Pattern[str]] = re.compile(r"Action:", re.IGNORECASE)
+_ACTION_INPUT_RE: Final[re.Pattern[str]] = re.compile(r"Action\s+Input:", re.IGNORECASE)
+_FINAL_ANSWER_RE: Final[re.Pattern[str]] = re.compile(r"Final\s+Answer:", re.IGNORECASE)
+_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"\s*")
+r"""Header patterns. Each has at most one unbounded repeat, so none backtracks.
 
-* Non-greedy quantifiers on ``thought``/``args`` so they don't swallow
-  subsequent headers or trailing whitespace.
-* ``[^\\n]+?`` on the tool name keeps it single-line.
-* Anchored at both ends; ``re.DOTALL`` lets the bodies span newlines.
-* Compiled once at module scope to avoid per-call cost and ReDoS surface.
+Earlier releases matched a whole completion with one regex per form. Several
+adjacent ``\s*`` and lazy groups made a failed match cubic in the length of a
+whitespace run: ``Thought:`` followed by 2,000 spaces blocked the event loop
+for about 30 seconds (BR-029). :func:`_split_tool` and :func:`_split_final`
+accept the same texts and return the same parts in one forward scan.
 """
 
-_FINAL_RE: Final[re.Pattern[str]] = re.compile(
-    r"^\s*Thought:\s*(?P<thought>.*?)\s*"
-    r"Final\s+Answer:\s*(?P<answer>.*?)\s*$",
-    re.IGNORECASE | re.DOTALL,
-)
-"""Matches the final-answer form: ``Thought: ... Final Answer: ...``."""
+
+def _skip_space(text: str, pos: int) -> int:
+    """Return the index of the first non-whitespace character at or after ``pos``."""
+    match = _SPACE_RE.match(text, pos)
+    return match.end() if match is not None else pos
+
+
+def _split_tool(text: str) -> tuple[str, str, str] | None:
+    """Split ``Thought: ... Action: ... Action Input: ...`` into its three bodies.
+
+    The first ``Action:`` that is followed by a one-line tool name and then,
+    on a later line, by ``Action Input:`` ends the thought.
+    """
+    start = _THOUGHT_RE.match(text)
+    if start is None:
+        return None
+    # The scan after one line's end is reused by every "Action:" on that line.
+    line_end = -1
+    line_header: re.Match[str] | None = None
+    for action in _ACTION_RE.finditer(text, start.end()):
+        name_start = _skip_space(text, action.end())
+        if line_end < name_start:
+            line_end = text.find("\n", name_start)
+            if line_end == -1:
+                line_end = len(text)
+            line_header = _ACTION_INPUT_RE.match(text, _skip_space(text, line_end))
+        header = line_header
+        tool = text[name_start:line_end]
+        if header is None:
+            # A blank name on the "Action:" line: only whitespace, with a line
+            # break somewhere after its first non-newline character.
+            header = _ACTION_INPUT_RE.match(text, name_start)
+            gap = text[action.end() : name_start].lstrip("\n")
+            if header is None or "\n" not in gap:
+                continue
+            tool = ""
+        return (
+            text[start.end() : action.start()].strip(),
+            tool.strip(),
+            text[header.end() :].strip(),
+        )
+    return None
+
+
+def _split_final(text: str) -> tuple[str, str] | None:
+    """Split ``Thought: ... Final Answer: ...`` into its two bodies."""
+    start = _THOUGHT_RE.match(text)
+    if start is None:
+        return None
+    header = _FINAL_ANSWER_RE.search(text, start.end())
+    if header is None:
+        return None
+    return text[start.end() : header.start()].strip(), text[header.end() :].strip()
 
 
 class ProseModeParser:
     """Classic ReACT format parser; tolerant of whitespace and case variants.
 
-    The parser attempts :data:`_TOOL_RE` first and only falls through to
-    :data:`_FINAL_RE` when no tool form matches. See the module docstring
+    The parser attempts :func:`_split_tool` first and only falls through to
+    :func:`_split_final` when no tool form matches. See the module docstring
     for the rationale behind the tie-break.
 
     Failure surfaces:
@@ -113,13 +159,19 @@ class ProseModeParser:
                 },
             )
 
-        tool_match = _TOOL_RE.match(completion)
-        if tool_match is not None:
-            return self._parse_tool(tool_match, completion)
+        tool_parts = _split_tool(completion)
+        if tool_parts is not None:
+            thought, tool_name, args_body = tool_parts
+            args = self._decode_action_input(args_body, completion)
+            return ThoughtAction(
+                thought=thought,
+                tool_call=ToolCall(name=tool_name, args=args),
+            )
 
-        final_match = _FINAL_RE.match(completion)
-        if final_match is not None:
-            return self._parse_final(final_match)
+        final_parts = _split_final(completion)
+        if final_parts is not None:
+            thought, answer = final_parts
+            return FinalAnswer(thought=thought, content=answer)
 
         raise ParserError(
             "no recognizable Thought/Action/Final Answer structure",
@@ -133,23 +185,6 @@ class ProseModeParser:
     # ------------------------------------------------------------------ #
     # Internal helpers                                                   #
     # ------------------------------------------------------------------ #
-
-    def _parse_tool(self, match: re.Match[str], completion: str) -> ThoughtAction:
-        """Build a :class:`ThoughtAction` from a tool-form match."""
-        thought = match.group("thought").strip()
-        tool_name = match.group("tool").strip()
-        args_body = match.group("args").strip()
-        args = self._decode_action_input(args_body, completion)
-        return ThoughtAction(
-            thought=thought,
-            tool_call=ToolCall(name=tool_name, args=args),
-        )
-
-    def _parse_final(self, match: re.Match[str]) -> FinalAnswer:
-        """Build a :class:`FinalAnswer` from a final-form match."""
-        thought = match.group("thought").strip()
-        answer = match.group("answer").strip()
-        return FinalAnswer(thought=thought, content=answer)
 
     def _decode_action_input(self, body: str, completion: str) -> dict[str, object]:
         """Decode the ``Action Input:`` body as JSON, with one fence retry.
@@ -211,6 +246,30 @@ class ProseModeParser:
         return decoded
 
     def _recover_action_input(
+        self, body: str, completion: str, first_err: ValueError | None
+    ) -> object:
+        """Run the recovery pass, then look for a whole object it cut short.
+
+        The fence rule stops at the first closing fence, which can be inside a
+        string argument (a code snippet, say). When it yields no object,
+        :func:`~fifty_agent_sdk.parser.json_mode._find_object` decodes from
+        the opening brace instead (BR-033).
+        """
+        try:
+            recovered = self._recover_candidate(body, completion, first_err)
+        except ParserError as exc:
+            if isinstance(exc.__cause__, RecursionError):
+                raise
+            found = _find_object(body, MAX_TOOL_ARGS_DEPTH, lambda _obj: True)
+            if found is None:
+                raise
+            return found
+        if isinstance(recovered, dict):
+            return recovered
+        found = _find_object(body, MAX_TOOL_ARGS_DEPTH, lambda _obj: True)
+        return recovered if found is None else found
+
+    def _recover_candidate(
         self, body: str, completion: str, first_err: ValueError | None
     ) -> object:
         """Run the one fence/brace recovery pass of :meth:`_decode_action_input`.
