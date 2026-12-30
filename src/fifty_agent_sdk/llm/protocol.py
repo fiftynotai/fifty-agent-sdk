@@ -61,7 +61,12 @@ class LLMClient(Protocol):
         MUST have ``finish_reason`` populated to one of the
         :data:`fifty_agent_sdk.llm.types.FinishReason` literals. ``usage`` may be
         zero on intermediate chunks and is only guaranteed on the final
-        chunk for providers that emit it.
+        chunk for providers that emit it. When the model calls tools, the
+        final chunk carries the complete ``message.tool_calls`` (FR-006).
+
+        The loop closes the iterator (``aclose()``, if it has one) once it has
+        the final chunk or its own consumer stops, so an implementation should
+        release its connection there.
 
         This method is declared as a sync ``def`` returning an
         :class:`~collections.abc.AsyncIterator` so consumers can do

@@ -378,7 +378,7 @@ async def test_text_modes_allow_stream(mode: ToolMode, final: str) -> None:
 
     events = await _collect(loop.run(_USER))
 
-    assert [e.text for e in events if isinstance(e, TokenEvent)] == [final[:8], final[8:]]
+    assert [e.text for e in events if isinstance(e, TokenEvent)] == ["streamed"]  # FR-006
     assert isinstance(events[-1], FinalEvent) and events[-1].text == "streamed"
 
 

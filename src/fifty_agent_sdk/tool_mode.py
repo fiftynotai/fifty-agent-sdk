@@ -21,7 +21,7 @@ text parser                   ``JsonModeParser``     ``ProseModeParser``    fina
 output format                 JSON envelope          Thought/Action prose   none (plain-text final)
 tool-result role              ``"assistant"``        ``"assistant"``        ``"tool"``, paired by id
                               (``"user"`` allowed)   (``"user"`` allowed)   (not configurable)
-``stream=True``               allowed                allowed                rejected
+``stream=True``               after parsing          after parsing          live
 ============================  =====================  =====================  ==========================
 
 Conflict rule
@@ -97,7 +97,8 @@ class ToolMode(StrEnum):
             any other non-blank text is the final answer, so a text tool call
             is never dispatched. Results go back as ``role="tool"`` paired by
             ``tool_call_id``. An empty completion triggers the one-shot parser
-            retry. Incompatible with ``stream=True``.
+            retry. With ``stream=True`` the answer is streamed as the model
+            writes it (FR-006).
     """
 
     JSON = "json"
@@ -203,13 +204,10 @@ def _resolve_legacy(
             "ToolMode.PROSE or ToolMode.NATIVE and let the mode supply it."
         )
     if stream and safety.native_tools_enabled:
-        # Message kept verbatim from 1.7.0 (loop.py) — existing tests match it.
         raise ValueError(
             "stream=True is incompatible with "
-            "SafetyConfig(native_tools_enabled=True): a streamed "
-            "completion carries no structured tool_calls, so native "
-            "tool dispatch can never fire. Disable streaming or turn "
-            "native_tools_enabled off."
+            "SafetyConfig(native_tools_enabled=True). Use "
+            "tool_mode=ToolMode.NATIVE, which streams, or disable one of them."
         )
     return _ResolvedToolMode(
         mode=None,
@@ -360,8 +358,7 @@ def _resolve_tool_mode(
     Raises:
         TypeError: Legacy path only, when ``parser`` is ``None``.
         ValueError: On an unknown mode, a mode/knob conflict,
-            ``ToolMode.NATIVE`` with ``stream=True``, or (legacy) ``stream=True``
-            with ``native_tools_enabled=True``.
+            or (legacy) ``stream=True`` with ``native_tools_enabled=True``.
     """
     if tool_mode is None:
         return _resolve_legacy(
@@ -379,15 +376,6 @@ def _resolve_tool_mode(
         raise ValueError(
             f"unknown tool_mode={tool_mode!r}; expected a ToolMode or one of {valid}"
         ) from None
-
-    if mode is ToolMode.NATIVE and stream:
-        raise _conflict(
-            mode,
-            "stream=True",
-            "a streamed completion carries no structured tool_calls, so native "
-            "tool dispatch can never fire",
-            "Set stream=False, or use tool_mode=ToolMode.JSON or ToolMode.PROSE to stream",
-        )
 
     if mode is ToolMode.NATIVE:
         # The field defaults to False, so only an EXPLICIT False is a conflict.

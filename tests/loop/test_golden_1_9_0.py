@@ -98,6 +98,17 @@ def _canonical(scenario: dict[str, list[dict[str, Any]]]) -> str:
     return json.dumps(scenario, sort_keys=True, ensure_ascii=False)
 
 
+def _one_token_per_answer(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The 1.9.0 events with the 2.0.0 token rule applied (FR-006).
+
+    Raw pieces of a JSON envelope became one token holding the answer.
+    """
+    answer = events[-1]["text"]
+    tokens = [e for e in events if e["event_type"] == "token"]
+    kept = [{**e, "text": answer} if e in tokens else e for e in events if e not in tokens[1:]]
+    return [{**e, "sequence": n} for n, e in enumerate(kept)]
+
+
 def test_golden_1_9_0_fixture_covers_every_scenario() -> None:
     """The fixture and the scenario table have exactly the same keys (FR-003 AC-4)."""
     assert sorted(_fixture()) == sorted(SCENARIOS_1_9_0)
@@ -106,4 +117,7 @@ def test_golden_1_9_0_fixture_covers_every_scenario() -> None:
 @pytest.mark.parametrize("key", sorted(SCENARIOS_1_9_0))
 async def test_golden_1_9_0(key: str) -> None:
     """With no interventions, bodies and events equal the 1.9.0 capture (FR-003 AC-4)."""
-    assert _canonical(await capture_scenario_1_9_0(key)) == _canonical(_fixture()[key])
+    expected = _fixture()[key]
+    if any(e["event_type"] == "token" for e in expected["events"]):
+        expected = {**expected, "events": _one_token_per_answer(expected["events"])}
+    assert _canonical(await capture_scenario_1_9_0(key)) == _canonical(expected)

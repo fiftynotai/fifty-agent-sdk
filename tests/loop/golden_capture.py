@@ -355,7 +355,10 @@ async def wire_bodies(llm: FakeLLMClient, *, stream: bool) -> list[dict[str, Any
     client is built only to reach it and is closed before returning.
     """
     client = OpenAICompatibleClient(
-        api_key="golden", base_url="http://golden.invalid", max_retries=0
+        stream_usage=False,  # FR-006 added it; the goldens predate it
+        api_key="golden",
+        base_url="http://golden.invalid",
+        max_retries=0,
     )
     try:
         return [client._build_body(req, model=req.model, stream=stream) for req in llm.calls]

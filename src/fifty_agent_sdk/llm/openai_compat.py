@@ -254,14 +254,17 @@ Model-written text in requests (BR-024)
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import sys
 from collections.abc import AsyncIterator
-from types import TracebackType
+from dataclasses import dataclass
+from types import SimpleNamespace, TracebackType
 from typing import Any, Literal, TypeGuard, get_args
 
 import httpx2
+import structlog
 from openai import (
     APIConnectionError,
     APIError,
@@ -270,6 +273,7 @@ from openai import (
     AsyncOpenAI,
     RateLimitError,
 )
+from pydantic import ValidationError
 
 from fifty_agent_sdk._json_depth import MAX_TOOL_ARGS_DEPTH, json_nesting_exceeds
 from fifty_agent_sdk._model_json import dumps_for_model, escape_surrogates
@@ -282,6 +286,8 @@ from fifty_agent_sdk.llm.types import (
     ToolCall,
     Usage,
 )
+
+_log = structlog.get_logger(__name__)
 
 # OpenAI returns ``"function_call"`` as a legacy finish reason that maps to
 # our protocol's ``"tool_calls"``. Anything outside this map is treated as an
@@ -528,6 +534,71 @@ def _media_type(content_type: str | None) -> str:
     return content_type.split(";", 1)[0].strip().casefold()
 
 
+@dataclass
+class _StreamedToolCall:
+    """One tool call being assembled from stream fragments."""
+
+    id: str | None = None
+    name: str = ""
+    arguments: str = ""
+
+
+class _StreamedToolCalls:
+    """Assembles the tool calls of one stream (FR-006).
+
+    Fragments are matched by ``index``. Compatible servers differ from OpenAI
+    in three ways this allows for: no ``index``, one ``index`` reused for
+    several calls (each new call then has its own id and name), and a new id on
+    every fragment of one call (those carry no name).
+    """
+
+    def __init__(self) -> None:
+        self.calls: list[_StreamedToolCall] = []
+        self._by_index: dict[int, _StreamedToolCall] = {}
+
+    def add(self, raw: Any) -> None:  # noqa: ANN401 - SDK shape is opaque
+        """Add the fragments in one upstream chunk, if it has any."""
+        choices = getattr(raw, "choices", None)
+        delta = getattr(choices[0], "delta", None) if choices else None
+        fragments = getattr(delta, "tool_calls", None)
+        if not isinstance(fragments, list):
+            return
+        for fragment in fragments:
+            function = getattr(fragment, "function", None)
+            name = getattr(function, "name", None) or ""
+            call = self._find(
+                getattr(fragment, "index", None), getattr(fragment, "id", None) or None, name
+            )
+            call.name = call.name or name
+            call.arguments += getattr(function, "arguments", None) or ""
+
+    def _find(self, index: int | None, call_id: str | None, name: str) -> _StreamedToolCall:
+        if index is None:
+            call = self.calls[-1] if self.calls else None
+        else:
+            call = self._by_index.get(index)
+        if call is None or (name and call_id is not None and call.id not in (None, call_id)):
+            call = _StreamedToolCall()
+            self.calls.append(call)
+        if index is not None:
+            self._by_index[index] = call
+        call.id = call.id or call_id
+        return call
+
+
+async def _close_stream(stream: object) -> None:
+    """Close an upstream stream; a failure to close is only logged."""
+    close = getattr(stream, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as e:
+        _log.debug("stream_close_failed", error_type=type(e).__name__)
+
+
 class OpenAICompatibleClient:
     """:class:`LLMClient` implementation backed by the ``openai`` Python SDK.
 
@@ -556,8 +627,8 @@ class OpenAICompatibleClient:
         http_client: Optional pre-configured ``httpx2.AsyncClient``, the HTTP
             library ``openai`` 3.x is built on. An ``httpx.AsyncClient`` still
             works at runtime while ``openai`` accepts it, but is not in the
-            type (MG-002). Useful for tests that need to inject a mock transport. When omitted, the
-            SDK builds its own client, OWNS it, and closes it on
+            type (MG-002). Useful for tests that need to inject a mock
+            transport. When omitted, the SDK builds its own client, OWNS it, and closes it on
             :meth:`aclose`. An INJECTED client is NOT closed by
             :meth:`aclose` — its lifecycle belongs to the caller. This
             owned-vs-injected discipline mirrors
@@ -573,6 +644,10 @@ class OpenAICompatibleClient:
             ``max_completion_tokens``. Has no effect when ``max_tokens`` is
             unset. On reasoning models the cap includes reasoning tokens, so
             a small cap can exhaust the budget before any visible output.
+        stream_usage: Ask for token usage on streamed responses
+            (``stream_options={"include_usage": True}``; FR-006). Without it
+            most providers report none. Set to ``False`` for a server that
+            rejects ``stream_options``.
     """
 
     def __init__(
@@ -585,6 +660,7 @@ class OpenAICompatibleClient:
         max_retries: int = 2,
         http_client: httpx2.AsyncClient | None = None,
         max_tokens_param: _MaxTokensParam | None = None,
+        stream_usage: bool = True,
     ) -> None:
         if max_tokens_param is not None and max_tokens_param not in get_args(_MaxTokensParam):
             raise ValueError(
@@ -603,6 +679,7 @@ class OpenAICompatibleClient:
         self._client = AsyncOpenAI(**kwargs)
         self._default_model = model
         self._max_tokens_param = max_tokens_param
+        self._stream_usage = stream_usage
         # Ownership discipline mirrors MCPClient: an injected http_client is
         # the caller's to close; only the client built here is closed by
         # aclose(). (`AsyncOpenAI.close()` closes the underlying HTTP client
@@ -765,6 +842,13 @@ class OpenAICompatibleClient:
         ``finish_reason`` without misreading an intermediate delta as
         terminal.
 
+        The terminal chunk is yielded last, once the upstream stream has ended
+        (FR-006). It also carries the stream's usage and the complete
+        ``message.tool_calls``, assembled from their fragments. A stream that
+        breaks off after the finish reason still yields it. One that ends
+        without a finish reason while tool calls are arriving raises
+        :class:`LLMError` with ``context["type"] == "IncompleteStream"``.
+
         Non-event-stream responses (BR-021)
             A 200 whose media type is not ``text/event-stream`` (a missing
             ``Content-Type`` included) is read whole before its first chunk
@@ -864,6 +948,11 @@ class OpenAICompatibleClient:
                     await response.aread()
                     buffered = response
             upstream_chunks = 0
+            # FR-006: the chunk with the finish reason is held back until the
+            # stream ends, because the usage chunk comes after it.
+            held: ChatResponse | None = None
+            usage: Usage | None = None
+            calls = _StreamedToolCalls()
             events = aiter(stream)
             while True:
                 # BR-023: only the openai iterator step is inside this `try`.
@@ -879,10 +968,18 @@ class OpenAICompatibleClient:
                     raw_chunk = await anext(events)
                 except StopAsyncIteration:
                     break
-                except json.JSONDecodeError:
-                    # BR-021's arm below handles it: the event data is text.
-                    raise
-                except (ValueError, RecursionError) as e:
+                except Exception as e:
+                    if held is not None:
+                        # FR-006: the answer is complete; only the usage chunk
+                        # or the end marker was lost.
+                        _log.warning("stream_failed_after_finish", error_type=type(e).__name__)
+                        break
+                    if isinstance(e, json.JSONDecodeError) or not isinstance(
+                        e, (ValueError, RecursionError)
+                    ):
+                        # The arms below handle these (JSONDecodeError: BR-021's,
+                        # because the event data is text).
+                        raise
                     raise LLMError(
                         _UNDECODABLE_STREAM_PREFIX + str(e),
                         context={
@@ -893,7 +990,21 @@ class OpenAICompatibleClient:
                         },
                     ) from e
                 upstream_chunks += 1
-                yield self._map_chunk(raw_chunk, model=model)
+                chunk = self._map_chunk(raw_chunk, model=model)
+                calls.add(raw_chunk)
+                if chunk.usage.total_tokens:
+                    usage = chunk.usage
+                if held is None and chunk.finish_reason == "in_progress":
+                    yield chunk
+                elif held is None:
+                    held = chunk
+                elif chunk.message.content:
+                    # Text after the finish reason: keep it, in order.
+                    late, held = held.message, held.model_copy(update={"message": chunk.message})
+                    if late.content:
+                        yield chunk.model_copy(
+                            update={"message": late, "finish_reason": "in_progress"}
+                        )
             if buffered is not None and upstream_chunks == 0:
                 raise _provider_body_error(
                     buffered.text,
@@ -904,6 +1015,19 @@ class OpenAICompatibleClient:
                         "phase": "stream",
                         "content_type": media_type[:_MAX_CONTENT_TYPE_LENGTH],
                     },
+                )
+            if held is not None:
+                tool_calls = self._map_stream_tool_calls(calls.calls, model=model)
+                yield held.model_copy(
+                    update={
+                        "message": held.message.model_copy(update={"tool_calls": tool_calls}),
+                        "usage": usage or held.usage,
+                    }
+                )
+            elif calls.calls:
+                raise LLMError(
+                    "The stream ended before the model finished its tool calls.",
+                    context={"model": model, "type": "IncompleteStream", "phase": "stream"},
                 )
         except APITimeoutError as e:
             raise LLMError(
@@ -956,6 +1080,10 @@ class OpenAICompatibleClient:
                 str(e),
                 context={"model": model, "type": type(e).__name__, "phase": "stream"},
             ) from e
+        finally:
+            # FR-006: a consumer that stops early must not leave the provider
+            # generating.
+            await _close_stream(stream)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -1076,6 +1204,8 @@ class OpenAICompatibleClient:
             "messages": [self._serialize_message(m) for m in request.messages],
             "stream": stream,
         }
+        if stream and self._stream_usage:
+            body["stream_options"] = {"include_usage": True}
         temperature = _wire_temperature(request, model)
         if temperature is not None:
             body["temperature"] = temperature
@@ -1343,6 +1473,26 @@ class OpenAICompatibleClient:
         return mapped
 
     @classmethod
+    def _map_stream_tool_calls(
+        cls, calls: list[_StreamedToolCall], *, model: str
+    ) -> list[ToolCall] | None:
+        """Map assembled streamed calls with the checks of :meth:`_map_tool_calls` (FR-006)."""
+        raw = [
+            SimpleNamespace(
+                id=call.id,
+                function=SimpleNamespace(name=call.name, arguments=call.arguments),
+            )
+            for call in calls
+        ]
+        try:
+            return cls._map_tool_calls(raw, model=model)
+        except ValidationError as e:
+            raise LLMError(
+                "provider tool_call has no usable name",
+                context={"model": model, "type": "MalformedResponse", "phase": "stream"},
+            ) from e
+
+    @classmethod
     def _map_chunk(cls, raw: Any, *, model: str) -> ChatResponse:  # noqa: ANN401 - SDK shape is opaque
         """Map a streaming SDK chunk into a delta-carrying :class:`ChatResponse`.
 
@@ -1381,10 +1531,8 @@ class OpenAICompatibleClient:
             choice = choices[0]
             delta = choice.delta
             content = ""
-            # NOTE: native tool_calls are intentionally NOT mapped here. A
-            # native tool-decision turn is non-streamed (BR-007 D5), and the
-            # loop's native precedence branch only fires when a real
-            # ChatResponse carries tool_calls — streamed turns never go native.
+            # Tool calls arrive in fragments, which `stream()` assembles onto
+            # the terminal chunk (FR-006).
             if delta is not None and delta.content is not None:
                 content = delta.content
             upstream_finish = choice.finish_reason

@@ -35,6 +35,7 @@ from fifty_agent_sdk import (
     TokenEvent,
     ToolCall,
     ToolFailedEvent,
+    ToolMode,
     ToolResult,
     ToolStartedEvent,
     Usage,
@@ -1102,9 +1103,8 @@ async def test_stream_mode_emits_token_events_on_final_answer() -> None:
     events = await _collect(loop.run([ChatMessage(role="user", content="q")]))
 
     token_events = [e for e in events if isinstance(e, TokenEvent)]
-    assert len(token_events) == len(parts)
-    # Token text concatenation should equal the original completion text.
-    assert "".join(t.text for t in token_events) == final_completion
+    # Tokens carry the answer, never the envelope around it (FR-006).
+    assert [t.text for t in token_events] == ["42"]
     # Final event payload is the parsed answer field, not the raw JSON.
     final_event = events[-1]
     assert isinstance(final_event, FinalEvent)
@@ -1143,14 +1143,16 @@ async def test_stream_mode_does_not_emit_token_events_on_tool_call() -> None:
 
 async def test_stream_mode_skips_empty_deltas() -> None:
     """Empty content chunks must NOT produce zero-length TokenEvents."""
-    final_completion = _final_json("ok")
-    chunks_with_empty = [
-        final_completion[: len(final_completion) // 2],
-        "",
-        final_completion[len(final_completion) // 2 :],
-    ]
-    llm = FakeLLMClient(replies=[make_stream_chunks(chunks_with_empty)])
-    loop = _make_loop(llm=llm, stream=True)
+    llm = FakeLLMClient(replies=[make_stream_chunks(["o", "", "k"])])
+    loop = AgentLoop(
+        llm=llm,
+        registry=Registry(),
+        prompts=PromptSections(persona="p"),
+        safety=SafetyConfig(),
+        model="m",
+        tool_mode=ToolMode.NATIVE,
+        stream=True,
+    )
 
     events = await _collect(loop.run([ChatMessage(role="user", content="q")]))
 

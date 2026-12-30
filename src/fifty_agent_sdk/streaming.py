@@ -176,17 +176,18 @@ class ToolFailedEvent(_EventBase):
 
 
 class TokenEvent(_EventBase):
-    """A single streamed delta of the FINAL answer.
+    """A piece of the answer's text.
 
-    Only emitted when :class:`fifty_agent_sdk.loop.AgentLoop` was constructed with
-    ``stream=True`` AND the iteration's parse resolved to a
-    :class:`fifty_agent_sdk.parser.base.FinalAnswer`. Intermediate
-    thought/action chunks are never token-streamed (the parser requires
-    the full structured completion to disambiguate).
+    Only emitted when :class:`fifty_agent_sdk.loop.AgentLoop` was constructed
+    with ``stream=True``. Under ``ToolMode.NATIVE`` tokens are live, and may
+    also carry text the model writes before a tool call; in every other mode
+    they follow the parsed answer (FR-006; see
+    :mod:`fifty_agent_sdk.loop`, "Streaming semantics"). A final answer's
+    tokens join to :attr:`FinalEvent.text`.
 
     Attributes:
         event_type: Literal discriminator; always ``"token"``.
-        text: The streamed delta as produced by the upstream LLM. Empty
+        text: The text of this piece. Empty
             deltas are dropped by the loop and never reach consumers.
     """
 

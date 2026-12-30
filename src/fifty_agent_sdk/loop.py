@@ -289,19 +289,25 @@ Cancellation
 
 Streaming semantics
     When ``stream=True``, :class:`fifty_agent_sdk.streaming.TokenEvent` deltas
-    are emitted ONLY for the terminal final answer. Intermediate
-    thought/action iterations are accumulated fully before any event
-    is emitted — the parser requires the complete structured completion
-    to disambiguate ``tool`` versus ``final``. This is a deliberate
-    contract trade-off.
+    carry the answer's text (FR-006). When they arrive depends on the mode.
 
-    Streaming is INCOMPATIBLE with native-tools mode: a streamed response
-    carries no structured ``tool_calls`` (the adapter deliberately drops
-    streamed tool-call deltas), so a ``stream=True`` +
-    ``native_tools_enabled=True`` loop would parse empty completions and
-    terminate on the fallback. ``AgentLoop(...)`` raises ``ValueError``
-    at construction when both are enabled, and likewise for
-    ``stream=True`` + ``tool_mode=ToolMode.NATIVE``.
+    ``ToolMode.NATIVE`` is live: each piece is yielded as the model writes it,
+    before that turn's ``ThoughtEvent``. Text the model writes before calling
+    a tool is streamed too, and is then followed by an ``ActionEvent``
+    instead of a ``FinalEvent``; a UI should treat tokens as provisional until
+    then. If the provider fails mid-answer, the tokens already sent are
+    followed by an ``ErrorEvent`` and the fallback ``FinalEvent``. While
+    ``SafetyConfig.require_tool_before_final`` could still reject the answer,
+    nothing is streamed.
+
+    ``JSON``, ``PROSE`` and custom parsers need the whole completion to tell a
+    tool call from an answer, so their tokens come after it is parsed: the
+    original pieces when they are exactly the answer, otherwise the answer as
+    one token. Before 2.0.0 they were the raw pieces, envelope included.
+
+    A final answer's tokens join to ``FinalEvent.text``. The legacy
+    ``SafetyConfig(native_tools_enabled=True)`` does not stream; use
+    ``tool_mode=ToolMode.NATIVE``.
 """
 
 from __future__ import annotations
@@ -310,7 +316,8 @@ import asyncio
 import enum
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, TypeVar
@@ -342,7 +349,6 @@ from fifty_agent_sdk.llm.types import (
     ChatMessage,
     ChatRequest,
     ChatResponse,
-    FinishReason,
     ToolCall,
     Usage,
 )
@@ -625,41 +631,50 @@ _INCOMPLETE_FINISH_REASONS: Final = frozenset({"length", "content_filter", "erro
 """
 
 
-async def _accumulate_stream(
-    llm: LLMClient, request: ChatRequest
-) -> tuple[ChatResponse, list[str]]:
-    """Drain :meth:`LLMClient.stream` into one response plus the per-chunk deltas.
+class _StreamedReply:
+    """Turns :meth:`LLMClient.stream` chunks into one response (FR-006)."""
 
-    Stops as soon as a chunk reports a non-``"in_progress"`` finish reason.
-    Empty deltas are skipped so they cannot leak into
-    :class:`fifty_agent_sdk.streaming.TokenEvent` replay.
+    def __init__(self) -> None:
+        self.deltas: list[str] = []
+        self._last: ChatResponse | None = None
+        self._usage: Usage | None = None
+        self._tool_calls: list[ToolCall] | None = None
 
-    Args:
-        llm: The :class:`fifty_agent_sdk.llm.protocol.LLMClient` to drive.
-        request: The :class:`fifty_agent_sdk.llm.types.ChatRequest` to stream.
+    async def read(self, chunks: AsyncIterator[ChatResponse]) -> AsyncGenerator[str]:
+        """Yield each non-empty delta, up to the chunk with a finish reason.
 
-    Returns:
-        The assembled response and its non-empty deltas in order. The
-        response's ``finish_reason`` is the terminal chunk's, or
-        ``"in_progress"`` when the stream ended without one (BR-034).
+        Closes ``chunks`` at the end, also when the caller stops early.
+        """
+        try:
+            async for chunk in chunks:
+                self._last = chunk
+                if chunk.usage.total_tokens:
+                    self._usage = chunk.usage
+                if chunk.message.tool_calls:
+                    self._tool_calls = chunk.message.tool_calls
+                if chunk.message.content:
+                    self.deltas.append(chunk.message.content)
+                    yield chunk.message.content
+                if chunk.finish_reason != "in_progress":
+                    break
+        finally:
+            close = getattr(chunks, "aclose", None)
+            if close is not None:
+                await close()
 
-    Raises:
-        fifty_agent_sdk.errors.LLMError: Forwarded from the underlying stream.
-    """
-    deltas: list[str] = []
-    finish_reason: FinishReason = "in_progress"
-    async for chunk in llm.stream(request):
-        if chunk.message.content:
-            deltas.append(chunk.message.content)
-        if chunk.finish_reason != "in_progress":
-            finish_reason = chunk.finish_reason
-            break
-    response = ChatResponse(
-        message=ChatMessage(role="assistant", content="".join(deltas)),
-        usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
-        finish_reason=finish_reason,
-    )
-    return response, deltas
+    def response(self) -> ChatResponse:
+        """The assembled response.
+
+        Its ``finish_reason`` is ``"in_progress"`` when the stream ended
+        without a terminal chunk (BR-034).
+        """
+        return ChatResponse(
+            message=ChatMessage(
+                role="assistant", content="".join(self.deltas), tool_calls=self._tool_calls
+            ),
+            usage=self._usage or Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+            finish_reason=self._last.finish_reason if self._last is not None else "in_progress",
+        )
 
 
 def _validate_reasoning_effort(reasoning_effort: object) -> str | None:
@@ -802,13 +817,12 @@ class AgentLoop:
         model: Model identifier embedded in every
             :class:`fifty_agent_sdk.llm.types.ChatRequest`.
         stream: If ``True``, use :meth:`LLMClient.stream` and emit
-            :class:`fifty_agent_sdk.streaming.TokenEvent` for the FINAL answer
-            only. Default ``False`` — uses :meth:`LLMClient.complete`,
-            no token events. MUST NOT be combined with
-            ``SafetyConfig(native_tools_enabled=True)`` or
-            ``tool_mode=ToolMode.NATIVE`` — streamed responses carry no
-            structured ``tool_calls``, so those combinations are rejected at
-            construction (see Raises).
+            :class:`fifty_agent_sdk.streaming.TokenEvent` events: live
+            under ``tool_mode=ToolMode.NATIVE``, after the completion is
+            parsed otherwise (see "Streaming semantics" above). Default
+            ``False`` — uses :meth:`LLMClient.complete`, no token events.
+            Cannot be combined with
+            ``SafetyConfig(native_tools_enabled=True)`` (see Raises).
         output_format: Optional override for the system prompt's
             ``output_format`` slot. When non-empty, replaces whatever is
             in ``prompts.output_format``. Useful for callers that want
@@ -930,15 +944,8 @@ class AgentLoop:
             number in ``[0.0, 2.0]`` (``bool`` and numeric strings are
             rejected); when ``tool_mode`` is not a valid :class:`ToolMode`; when
             ``tool_mode`` conflicts with an owned knob (see ``tool_mode``);
-            when ``tool_mode=ToolMode.NATIVE`` is combined with
-            ``stream=True``; and when ``stream=True`` is combined with
-            ``SafetyConfig(native_tools_enabled=True)``. A streamed
-            completion carries no structured ``tool_calls`` (the LLM
-            adapter deliberately drops streamed tool-call deltas), so the
-            combination can never dispatch a native tool call — every
-            streamed turn would parse empty content, burn the parser
-            retry, and terminate on the fallback message. The
-            misconfiguration is rejected at construction instead. Also
+            and when ``stream=True`` is combined with the legacy
+            ``SafetyConfig(native_tools_enabled=True)``. Also
             (FR-004, a non-empty ``skills`` only): when ``prompts.skills`` is
             not empty (the loop renders that slot itself); when the registry
             already has a tool named ``skills.tool_name`` (pass
@@ -1012,6 +1019,7 @@ class AgentLoop:
         self._safety = safety
         self._model = model
         self._stream = stream
+        self._live_tokens = stream and resolved.mode is ToolMode.NATIVE
         self._tool_message_role: Literal["tool", "user", "assistant"] = resolved.tool_message_role
         self._hooks = hooks
         # FR-003: resolved once, at construction (coding_guidelines §8b); run()
@@ -1264,9 +1272,41 @@ class AgentLoop:
             while True:
                 # ----- 1. Build request and call LLM ------------------------
                 request = self._build_request(working)
+                started = False
                 try:
                     llm_t0 = time.perf_counter()
-                    response, deltas = await self._call_llm(request)
+                    if self._stream:
+                        # FR-006: under NATIVE any text is the answer (or the
+                        # model's words before a tool call), so it goes out as
+                        # it arrives, unless `require_tool_before_final` could
+                        # still reject it. The text formats need the whole
+                        # completion first.
+                        live = self._live_tokens and not (
+                            self._safety.require_tool_before_final
+                            and not tool_invoked_this_run
+                            and not tool_final_forced
+                        )
+                        reply = _StreamedReply()
+                        held = ""
+                        async with aclosing(reply.read(self._llm.stream(request))) as texts:
+                            async for text in texts:
+                                if not live:
+                                    continue
+                                # Leading whitespace waits for visible text: a
+                                # blank completion is retried, not answered.
+                                held += text
+                                if not started and not held.strip():
+                                    continue
+                                started = True
+                                consumer_t0 = time.perf_counter()
+                                yield self._make_event(TokenEvent, sequence_box, text=held)
+                                # The consumer's own time is not the LLM's.
+                                llm_t0 += time.perf_counter() - consumer_t0
+                                held = ""
+                        response = reply.response()
+                        deltas = reply.deltas
+                    else:
+                        response = await self._llm.complete(request)
                     completion = response.message.content
                     llm_duration_ms = (time.perf_counter() - llm_t0) * 1000
                 except LLMError as exc:
@@ -1492,7 +1532,11 @@ class AgentLoop:
                         run_id=run_id,
                     )
                 yield self._make_event(ThoughtEvent, sequence_box, text=parsed.thought)
-                if self._stream:
+                if self._stream and not started:
+                    # FR-006: the tokens always join to `FinalEvent.text`, so
+                    # an answer inside an envelope goes out as one token.
+                    if "".join(deltas) != parsed.content:
+                        deltas = [parsed.content] if parsed.content else []
                     for delta in deltas:
                         yield self._make_event(TokenEvent, sequence_box, text=delta)
                 yield self._make_event(
@@ -2208,23 +2252,6 @@ class AgentLoop:
             role=self._tool_message_role,
             content=content,
         )
-
-    async def _call_llm(self, request: ChatRequest) -> tuple[ChatResponse, list[str]]:
-        """Call the LLM in either streaming or non-streaming mode.
-
-        Args:
-            request: The :class:`ChatRequest` to issue.
-
-        Returns:
-            The response, assembled from the chunks in stream mode, and the
-            per-chunk deltas (empty in non-stream mode).
-
-        Raises:
-            fifty_agent_sdk.errors.LLMError: Forwarded from the underlying client.
-        """
-        if self._stream:
-            return await _accumulate_stream(self._llm, request)
-        return await self._llm.complete(request), []
 
     async def _invoke_hook(self, hook_name: str, hook: Any, *args: Any) -> None:
         """Dispatch a single Loop-tier observability hook.
