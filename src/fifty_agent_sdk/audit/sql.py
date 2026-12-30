@@ -45,7 +45,8 @@ Engine ownership
 
 Error wrapping contract
     :meth:`record` wraps :class:`sqlalchemy.exc.SQLAlchemyError` (the
-    SQLAlchemy base class) into :class:`fifty_agent_sdk.errors.StateStoreError`
+    SQLAlchemy base class), and the :class:`OSError` or asyncpg error a
+    failed connection raises (BR-035), into :class:`fifty_agent_sdk.errors.StateStoreError`
     with:
 
     * ``message``: ``"SqlAuditSink.record failed for session_id=<id>"``
@@ -65,7 +66,7 @@ Error wrapping contract
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import structlog
@@ -80,7 +81,6 @@ try:
         func,
     )
     from sqlalchemy.dialects.postgresql import JSONB
-    from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -94,6 +94,7 @@ except ImportError as exc:  # pragma: no cover - exercised via importlib in test
         "fifty_agent_sdk.audit.sql requires SQLAlchemy. Install with: pip install 'fifty-agent-sdk[sql]'"
     ) from exc
 
+from fifty_agent_sdk._sql_errors import BACKEND_ERRORS
 from fifty_agent_sdk.audit.protocol import AuditEvent
 from fifty_agent_sdk.errors import StateStoreError
 
@@ -204,7 +205,7 @@ review the output before applying.
 
 
 def _wrap_audit_sink_error(
-    exc: SQLAlchemyError,
+    exc: Exception,
     *,
     session_id: str,
     operation: str,
@@ -248,7 +249,8 @@ class SqlAuditSink:
           engine. :meth:`aclose` is a no-op on the engine.
 
     Failure mode:
-        :meth:`record` wraps :class:`sqlalchemy.exc.SQLAlchemyError` into
+        :meth:`record` wraps :class:`sqlalchemy.exc.SQLAlchemyError` and
+        connection failures into
         :class:`fifty_agent_sdk.errors.StateStoreError` with ``context["wrapped"]``
         carrying the underlying class name. See the module docstring for
         the full contract.
@@ -309,7 +311,12 @@ class SqlAuditSink:
                         session_id=event.session_id,
                         user_id=event.user_id,
                         event_type=event.event_type,
-                        timestamp=event.timestamp,
+                        # SQLite drops the offset, so store the UTC instant (BR-035).
+                        timestamp=(
+                            event.timestamp.astimezone(UTC)
+                            if event.timestamp.tzinfo is not None
+                            else event.timestamp
+                        ),
                         payload=event.payload,
                     )
                 )
@@ -319,7 +326,7 @@ class SqlAuditSink:
                 session_id=event.session_id,
                 event_type=event.event_type,
             )
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_audit_sink_error(
                 exc, session_id=event.session_id, operation="record"
             ) from exc

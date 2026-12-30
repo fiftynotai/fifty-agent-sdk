@@ -50,6 +50,7 @@ from datetime import UTC, datetime
 from typing import Final
 
 from fifty_agent_sdk.llm.types import ChatMessage
+from fifty_agent_sdk.state._lineage import plan_truncation
 from fifty_agent_sdk.state.protocol import TRUNK_BRANCH_ID, BranchInfo
 
 _DEFAULT_TTL_SECONDS: Final = 3600.0
@@ -460,7 +461,11 @@ class MemoryStateStore:
         ``sequence > N``.
 
         Only the branch's own messages are removed — a fork's inherited prefix
-        is never touched. Idempotent; a no-op on an unknown session or branch.
+        is never touched. Forks of the truncated branch keep their own messages
+        and the inherited ones that survive, and do not pick up messages
+        appended to the branch afterwards: their ``forked_from_sequence`` is
+        lowered to match (BR-031). Idempotent; a no-op on an unknown session
+        or branch.
         """
         async with self._session_guard(session_id):
             session = self._expire_current_session(session_id, _monotonic())
@@ -471,12 +476,18 @@ class MemoryStateStore:
             if branch is None:
                 self._touch(session)
                 return
-            anchor = branch.forked_from_sequence or 0
-            # Own message at index i has materialized sequence anchor + 1 + i;
-            # keep those with sequence <= N (the first ``N - anchor``), drop the
-            # rest. Slicing clamps naturally for out-of-range N.
-            keep = sequence - anchor
-            del branch.messages[max(keep, 0) :]
+            plan = plan_truncation(
+                {
+                    bid: (b.parent_branch_id, b.forked_from_sequence)
+                    for bid, b in session.branches.items()
+                },
+                {bid: len(b.messages) for bid, b in session.branches.items()},
+                target,
+                sequence,
+            )
+            del branch.messages[plan.keep_own :]
+            for bid, anchor in plan.anchors.items():
+                session.branches[bid].forked_from_sequence = anchor
             self._touch(session)
 
 

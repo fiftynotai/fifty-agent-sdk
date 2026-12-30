@@ -513,7 +513,7 @@ async def test_mutation_wraps_watch_error_after_bounded_retries(
     store_with_ttl: RedisStateStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BR-015 sustained optimistic-lock contention fails after three attempts."""
+    """BR-015 sustained optimistic-lock contention fails after a bounded retry."""
     calls = 0
 
     async def always_conflict(_pipe: Any, _session_id: str) -> Any:
@@ -524,7 +524,7 @@ async def test_mutation_wraps_watch_error_after_bounded_retries(
     monkeypatch.setattr(store_with_ttl, "_mutation_snapshot", always_conflict)
     with pytest.raises(StateStoreError) as excinfo:
         await store_with_ttl.append("retry", ChatMessage(role="user", content="never"))
-    assert calls == 3
+    assert calls == 10
     assert excinfo.value.context["wrapped"] == "WatchError"
 
 
@@ -548,12 +548,12 @@ def test_non_positive_ttl_seconds_rejected() -> None:
 async def test_get_messages_wraps_redis_error(
     store: RedisStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A RedisError from LRANGE surfaces as a wrapped StateStoreError."""
+    """A RedisError from the read surfaces as a wrapped StateStoreError."""
 
-    async def boom(*_args: object, **_kwargs: object) -> object:
+    def boom(*_args: object, **_kwargs: object) -> object:
         raise RedisError("backend down")
 
-    monkeypatch.setattr(store._client, "lrange", boom)
+    monkeypatch.setattr(store._client, "pipeline", boom)
 
     with pytest.raises(StateStoreError) as exc_info:
         await store.get_messages("sid-1")
@@ -590,10 +590,10 @@ async def test_delete_wraps_redis_error(
 ) -> None:
     """A RedisError from DEL surfaces as a wrapped StateStoreError."""
 
-    async def boom(*_args: object, **_kwargs: object) -> object:
+    def boom(*_args: object, **_kwargs: object) -> object:
         raise RedisError("del failed")
 
-    monkeypatch.setattr(store._client, "delete", boom)
+    monkeypatch.setattr(store._client, "pipeline", boom)
 
     with pytest.raises(StateStoreError) as exc_info:
         await store.delete("sid-3")
@@ -610,10 +610,10 @@ async def test_wrapped_error_carries_underlying_class_name(
     """``context['wrapped']`` records the concrete RedisError subclass."""
     from redis.exceptions import ConnectionError as RedisConnectionError
 
-    async def boom(*_args: object, **_kwargs: object) -> object:
+    def boom(*_args: object, **_kwargs: object) -> object:
         raise RedisConnectionError("connection refused")
 
-    monkeypatch.setattr(store._client, "lrange", boom)
+    monkeypatch.setattr(store._client, "pipeline", boom)
 
     with pytest.raises(StateStoreError) as exc_info:
         await store.get_messages("sid-1")
