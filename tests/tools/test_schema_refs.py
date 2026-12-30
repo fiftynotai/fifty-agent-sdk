@@ -100,3 +100,19 @@ def test_inline_local_refs_contains_ordinary_nesting_recursion_error() -> None:
         inline_local_refs(node, {})
     assert isinstance(exc.value.__cause__, RecursionError)
     assert "SCHEMA_SECRET_MUST_NOT_ESCAPE" not in str(exc.value)
+
+
+def test_draft_07_definitions_are_inlined() -> None:
+    """BR-030: ``#/definitions/`` is the older name of ``#/$defs/``."""
+    defs = {"City": {"type": "string"}}
+    node = {"a": {"$ref": "#/definitions/City"}, "b": {"$ref": "#/$defs/City"}}
+    assert inline_local_refs(node, {}, defs) == {
+        "a": {"type": "string"},
+        "b": {"$ref": "#/$defs/City"},
+    }
+
+
+def test_definitions_cycle_is_refused() -> None:
+    defs = {"Node": {"properties": {"next": {"$ref": "#/definitions/Node"}}}}
+    with pytest.raises(ValueError, match="Node -> Node"):
+        inline_local_refs({"$ref": "#/definitions/Node"}, {}, defs)

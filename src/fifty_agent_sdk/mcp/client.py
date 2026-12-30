@@ -96,6 +96,7 @@ from typing import Any, Final, TypeAlias
 
 import httpx
 import structlog
+from mcp import ClientSession
 from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, Tool
 from pydantic import BaseModel, ConfigDict, Field
@@ -114,6 +115,9 @@ log or :class:`MCPError` context capture. The underlying ``mcp`` transport
 may log a session id at INFO; a session id is not a secret, but no auth
 material ever reaches those lines because auth lives on the httpx client.
 """
+
+_MAX_TOOL_PAGES: Final[int] = 1_000
+"""Most ``tools/list`` pages :meth:`MCPClient.discover` follows (BR-030)."""
 
 _REDACTION_SENTINEL: Final[str] = "<redacted>"
 """Replacement value substituted for any redacted header value."""
@@ -437,7 +441,8 @@ class MCPClient:
         """Fetch the remote tool catalog via the ``tools/list`` MCP method.
 
         Opens a session (``initialize`` → ``list_tools`` → close) and maps each
-        :class:`mcp.types.Tool` into a :class:`MCPToolDef`.
+        :class:`mcp.types.Tool` into a :class:`MCPToolDef`. A catalog the
+        server splits into pages is read to the end (BR-030).
 
         Returns:
             A list of :class:`MCPToolDef`.
@@ -446,7 +451,8 @@ class MCPClient:
             MCPError: For any transport failure, protocol/handshake failure,
                 or server-returned JSON-RPC error. Also raised with
                 ``message == "MCP client is closed"`` when invoked after
-                :meth:`aclose`.
+                :meth:`aclose`, and when the server repeats a page cursor or
+                sends more than :data:`_MAX_TOOL_PAGES` pages.
             asyncio.CancelledError: Propagates untouched — including when it
                 arrives as a leaf of a mixed anyio ``BaseExceptionGroup``
                 (cancellation racing a real transport error). See
@@ -471,15 +477,43 @@ class MCPClient:
         try:
             transport = self._build_transport(headers)
             async with transport.connect() as session:
-                result = await session.list_tools()
+                tools, paging_error = await self._list_all_tools(session)
         except McpError as exc:
             raise self._mcp_error_from_protocol(exc, base_context) from exc
         except RuntimeError as exc:
             raise self._mcp_error_from_runtime(exc, base_context) from exc
         except (httpx.HTTPError, BaseExceptionGroup) as exc:
             raise self._mcp_error_from_transport(exc, base_context) from exc
+        if paging_error is not None:
+            raise MCPError(paging_error, context=base_context)
         log.debug("mcp.call_ok")
-        return [self._map_tool(tool) for tool in result.tools]
+        return [self._map_tool(tool) for tool in tools]
+
+    @staticmethod
+    async def _list_all_tools(session: ClientSession) -> tuple[list[Tool], str | None]:
+        """Follow ``nextCursor`` through every ``tools/list`` page.
+
+        Returns:
+            The tools in server order, and why paging was abandoned (``None``
+            when it reached the last page). The reason is returned, not
+            raised, because an exception raised inside the session's task
+            group reaches the caller wrapped in an ``ExceptionGroup``.
+        """
+        tools: list[Tool] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        for _page in range(_MAX_TOOL_PAGES):
+            result = await (
+                session.list_tools() if cursor is None else session.list_tools(cursor=cursor)
+            )
+            tools.extend(result.tools)
+            cursor = result.nextCursor
+            if cursor is None:
+                return tools, None
+            if cursor in seen:
+                return tools, "MCP server repeated a tools/list cursor"
+            seen.add(cursor)
+        return tools, f"MCP server sent more than {_MAX_TOOL_PAGES} tools/list pages"
 
     async def invoke(self, name: str, args: dict[str, Any]) -> Any:
         """Invoke a remote tool via the ``tools/call`` MCP method.

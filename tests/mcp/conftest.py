@@ -118,6 +118,8 @@ class ControllableServer:
         self._catalog: list[dict[str, Any]] = []
         self._handlers: dict[str, ToolHandler] = {}
         self.list_calls: int = 0
+        self.page_size: int | None = None
+        self.repeat_cursor: bool = False
 
     def set_tool_catalog(self, defs: list[dict[str, Any]]) -> None:
         self._catalog = list(defs)
@@ -125,8 +127,10 @@ class ControllableServer:
     def register_tool(self, name: str, handler: ToolHandler) -> None:
         self._handlers[name] = handler
 
-    def list_tools_result(self) -> ListToolsResult:
+    def list_tools_result(self, cursor: str | None = None) -> ListToolsResult:
         self.list_calls += 1
+        start = int(cursor or 0)
+        stop = len(self._catalog) if self.page_size is None else start + self.page_size
         tools = [
             Tool(
                 name=d["name"],
@@ -135,9 +139,12 @@ class ControllableServer:
                     "inputSchema", {"type": "object", "properties": {}, "required": []}
                 ),
             )
-            for d in self._catalog
+            for d in self._catalog[start:stop]
         ]
-        return ListToolsResult(tools=tools)
+        next_cursor = str(stop) if stop < len(self._catalog) else None
+        if self.repeat_cursor:
+            next_cursor = "0"
+        return ListToolsResult(tools=tools, nextCursor=next_cursor)
 
     def call_tool_result(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         handler = self._handlers.get(name)
@@ -163,8 +170,10 @@ class _ControllableSession:
     def __init__(self, server: ControllableServer) -> None:
         self._server = server
 
-    async def list_tools(self) -> ListToolsResult:
-        return self._server.list_tools_result()
+    async def list_tools(self, cursor: str | None = None) -> ListToolsResult:
+        if cursor is None:
+            return self._server.list_tools_result()
+        return self._server.list_tools_result(cursor)
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> CallToolResult:
         return self._server.call_tool_result(name, arguments or {})

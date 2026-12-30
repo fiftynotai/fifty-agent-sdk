@@ -27,10 +27,18 @@ import httpx
 import pytest
 from mcp.server.fastmcp import FastMCP
 
+import fifty_agent_sdk.mcp.client as mcp_client_module
 from fifty_agent_sdk.errors import MCPError
 from fifty_agent_sdk.mcp import MCPClient, MCPClientConfig
 
-from .conftest import MCP_URL, StrictTransportMock, make_compat_client, make_strict_http_client
+from .conftest import (
+    MCP_URL,
+    ControllableServer,
+    StrictTransportMock,
+    make_compat_client,
+    make_controllable_client,
+    make_strict_http_client,
+)
 
 
 def _config(**overrides: Any) -> MCPClientConfig:
@@ -605,3 +613,31 @@ async def test_mcperror_context_keys_match_class_docstring_allowlist(
         f"class-docstring allow-list names key(s) the runtime never "
         f"emits (stale doc): {sorted(stale)}"
     )
+
+
+async def test_discover_follows_every_page() -> None:
+    """BR-030: a paginated catalog used to be cut off after its first page."""
+    server = ControllableServer()
+    server.set_tool_catalog([{"name": f"t{n}"} for n in range(6)])
+    server.page_size = 2
+    tools = await make_controllable_client(server).discover()
+    assert [tool.name for tool in tools] == [f"t{n}" for n in range(6)]
+    assert server.list_calls == 3
+
+
+async def test_discover_refuses_a_repeated_cursor() -> None:
+    server = ControllableServer()
+    server.set_tool_catalog([{"name": "t0"}])
+    server.repeat_cursor = True
+    with pytest.raises(MCPError, match="repeated a tools/list cursor"):
+        await make_controllable_client(server).discover()
+    assert server.list_calls == 2
+
+
+async def test_discover_bounds_the_page_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mcp_client_module, "_MAX_TOOL_PAGES", 2)
+    server = ControllableServer()
+    server.set_tool_catalog([{"name": f"t{n}"} for n in range(6)])
+    server.page_size = 1
+    with pytest.raises(MCPError, match="more than 2 tools/list pages"):
+        await make_controllable_client(server).discover()
