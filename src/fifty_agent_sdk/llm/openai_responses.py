@@ -20,9 +20,9 @@ Errors
     :class:`~fifty_agent_sdk.llm.openai_compat.OpenAICompatibleClient`,
     ``"ContextLengthExceeded"`` included. ``"ResponseFailed"`` is this
     client's own (OpenAI reported the response as failed; its error code is
-    ``context["code"]``). ``"IncompleteToolCall"`` (the output limit cut a
-    tool call short) and ``"IncompleteStream"`` (the stream ended early) are
-    also raised by the Chat client's ``stream()``.
+    ``context["code"]``). ``"IncompleteToolCall"`` (the response was
+    cut off inside a tool call) and ``"IncompleteStream"`` (the stream ended early) are
+    also raised by the Chat client.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from fifty_agent_sdk._model_json import dumps_for_model, escape_surrogates
 from fifty_agent_sdk.errors import LLMError
 from fifty_agent_sdk.llm.openai_compat import (
+    _CUT_TOOL_CALL,
     _ERROR_ENVELOPE_PREFIX,
     _EVENT_STREAM_MEDIA_TYPE,
     _MAX_COMPLETION_TOKENS_MODEL_RE,
@@ -150,7 +151,8 @@ class OpenAIResponsesClient(_OpenAIClient):
             raise _provider_body_error(
                 raw, model=model, type_="NonJsonProviderBody", prefix=_NON_JSON_BODY_PREFIX
             )
-        if getattr(raw, "error", None) and not getattr(raw, "status", None):
+        error = getattr(raw, "error", None)
+        if error and (isinstance(error, str) or not getattr(raw, "status", None)):
             # An error envelope, not a response OpenAI reports as failed.
             raise _provider_body_error(
                 raw_response.content.decode("utf-8", "replace"),
@@ -320,7 +322,7 @@ class OpenAIResponsesClient(_OpenAIClient):
         for item in raw:
             if item.status == "incomplete":
                 raise LLMError(
-                    "The output limit was reached inside a tool call.",
+                    _CUT_TOOL_CALL,
                     context=_context(model, "IncompleteToolCall", phase),
                 )
             if not item.call_id:
@@ -461,17 +463,24 @@ def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -
 
     That is commentary before a tool call, or everything when the server sent
     no deltas. It follows the streamed text, whatever its place in ``output``.
+    Streamed text is recognised by what it says first and by its index second,
+    because a compatible server can number its deltas differently.
     """
     texts, _ = _texts(output)
+    left = dict(streamed)
     rest = ""
-    if last in texts:
-        rest = (
-            texts[last].removeprefix(streamed[last])
-            if texts[last].startswith(streamed[last])
-            else ""
-        )
+    unsent: list[tuple[int, str]] = []
     for position, text in texts.items():
-        if position not in streamed:
+        match = next((n for n in (position, *left) if n in left and text.startswith(left[n])), None)
+        if match is None:
+            unsent.append((position, text))
+            continue
+        sent = left.pop(match)
+        if match == last:
+            rest = text[len(sent) :]
+    for position, text in unsent:
+        # What is left here was streamed with other words; it is not sent twice.
+        if left.pop(position, None) is None:
             rest += (_MESSAGE_SEPARATOR if streamed or rest else "") + text
     return rest
 

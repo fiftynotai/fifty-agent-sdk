@@ -384,6 +384,27 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
     assert body.closed
 
 
+@pytest.mark.parametrize(
+    ("deltas", "output", "rest"),
+    [
+        ([(0, "he")], [_message("hello")], "llo"),
+        ([(0, "hello")], [REASONING, _message("hello")], ""),
+        ([(0, "b")], [_message("a"), _message("b"), _function_call()], "\n\na"),
+        ([(0, "Hello")], [_message("hello")], ""),
+    ],
+    ids=["cut-short", "other-index", "index-of-another", "other-words"],
+)
+async def test_the_last_chunk_adds_only_what_the_deltas_left_out(
+    httpx_mock: HTTPXMock, deltas: list[tuple[int, str]], output: list[Any], rest: str
+) -> None:
+    kind = "response.output_text.delta"
+    events = [{"type": kind, "output_index": n, "delta": text} for n, text in deltas]
+    body = _sse(*events, {"type": "response.completed", "response": _response(*output)})
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
+    _, last = await _call(_client(), _request(), stream=True)
+    assert last.message.content == rest
+
+
 async def test_a_stream_without_deltas_still_gives_the_text(httpx_mock: HTTPXMock) -> None:
     _reply(httpx_mock, _response(_message("hello")), stream=True, deltas=False)
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
@@ -503,6 +524,8 @@ async def test_bad_tool_arguments(httpx_mock: HTTPXMock, stream: bool, arguments
     with pytest.raises(LLMError) as exc:
         await _call(_client(), _request(), stream=stream)
     assert exc.value.context["type"] == "MalformedResponse"
+    if arguments == "[]":
+        assert exc.value.context["tool_call_id"] == "call_1"
 
 
 @pytest.mark.parametrize(
@@ -519,6 +542,12 @@ async def test_bad_tool_arguments(httpx_mock: HTTPXMock, stream: bool, arguments
             b'{"error": "context_length_exceeded"}',
             "ContextLengthExceeded",
         ),
+        (
+            False,
+            "application/json",
+            b'{"status": "error", "error": "context_length_exceeded"}',
+            "ContextLengthExceeded",
+        ),
         (True, "text/plain", b"upstream busy", "NonStreamProviderBody"),
         (True, "text/event-stream", b"data: nope\n\n", "NonJsonProviderBody"),
         (True, "text/event-stream", b"", "IncompleteStream"),
@@ -533,6 +562,7 @@ async def test_unreadable_bodies(
         await _call(_client(), _request(), stream=stream)
     if type_ is not None:
         assert exc.value.context["type"] == type_
+    assert exc.value.context.get("phase") == ("stream" if stream else None)
 
 
 # --- in the loop ---------------------------------------------------------------

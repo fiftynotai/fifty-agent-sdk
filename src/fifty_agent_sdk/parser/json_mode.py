@@ -137,8 +137,8 @@ _MAX_OBJECT_STARTS: Final[int] = 8
 
 _DECODER: Final = json.JSONDecoder()
 
-_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"""\{[^{}"']*\}""")
-"""A brace pair in prose, such as ``{name}``: no quotes and nothing nested."""
+_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\{[\w .-]*\}")
+"""A name in braces in prose, such as ``{user_id}``. Not a comment or a key."""
 
 
 def _find_object(
@@ -149,8 +149,8 @@ def _find_object(
     Decodes from an opening brace to wherever that object really ends, so a
     code fence inside one of its strings does not cut it short (BR-033). Runs
     only after :func:`_strip_code_fences` found nothing usable. An object
-    followed by another opening brace is refused, because the text may then
-    hold a second, conflicting object. When an object cannot be decoded, the
+    followed by another brace is refused: the text may then hold a second,
+    conflicting object, or this one may be inside a broken one. When an object cannot be decoded, the
     search stops: the next brace may be inside it, and a nested or quoted
     object is not what the model asked for. Only a :data:`_PLACEHOLDER_RE`
     is stepped over.
@@ -174,7 +174,7 @@ def _find_object(
             end = placeholder.end()
         else:
             if accept is None or accept(decoded):
-                return decoded if "{" not in text[end:] else None
+                return None if "{" in text[end:] or "}" in text[end:] else decoded
         start = text.find("{", end)
     return None
 

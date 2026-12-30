@@ -35,6 +35,7 @@ Lifecycle
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import ContextVar
@@ -95,7 +96,7 @@ class Exchange:
 
     Attributes:
         era: What earlier calls learned about the server.
-        failed_status: HTTP status that answered the last MCP message, when it
+        failed_status: HTTP status that answered the last MCP request, when it
             was 400 or higher; ``None`` while no answer has come. ``mcp`` 2.x turns such a response into a protocol error
             that does not carry the status.
     """
@@ -107,25 +108,40 @@ class Exchange:
 _exchange: ContextVar[Exchange | None] = ContextVar("fifty_agent_sdk_mcp_exchange", default=None)
 
 
+def _is_mcp_request(request: httpx2.Request) -> bool:
+    """Whether an HTTP request carries an MCP request, which gets an answer.
+
+    A notification does not. ``mcp`` sends one after a timeout, and a server
+    that rejects it must not give the timed-out call a status.
+    """
+    if request.method != "POST":
+        return False
+    try:
+        message = json.loads(request.content)
+    except (ValueError, httpx2.RequestNotRead):
+        return False
+    return isinstance(message, dict) and "id" in message and "method" in message
+
+
 async def _clear_status(request: httpx2.Request) -> None:
-    """``httpx2`` request hook: a new message has no status yet.
+    """``httpx2`` request hook: a new MCP request has no status yet.
 
     Without it, one that is never answered would report the status of the
-    message before it, such as the 400 an older server gives the probe.
+    one before it, such as the 400 an older server gives the probe.
     """
     exchange = _exchange.get()
-    if exchange is not None and request.method == "POST":
+    if exchange is not None and _is_mcp_request(request):
         exchange.failed_status = None
 
 
 async def _record_status(response: httpx2.Response) -> None:
-    """``httpx2`` response hook: note a failed POST on the call that sent it.
+    """``httpx2`` response hook: note a failed MCP request on its call.
 
     The call is found through a context variable, which the tasks ``mcp``
     starts inherit, so calls sharing one injected client stay apart.
     """
     exchange = _exchange.get()
-    if exchange is not None and response.request.method == "POST":
+    if exchange is not None and _is_mcp_request(response.request):
         exchange.failed_status = response.status_code if response.status_code >= 400 else None
 
 

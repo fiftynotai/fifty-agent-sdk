@@ -125,6 +125,14 @@ async def test_split_calls_and_late_usage_land_on_the_last_chunk(httpx_mock: HTT
         ),
         pytest.param(
             [
+                _call(name="add", arguments='{"x":1}'),
+                _call(name="add", arguments=""),
+                _call(arguments='{"x":2}'),
+            ],
+            id="no-index-no-id-name-first",
+        ),
+        pytest.param(
+            [
                 _call(index=0, id="a", name="add", arguments='{"x":'),
                 _call(index=0, id="other", arguments="1}"),
                 _call(index=1, id="b", name="add", arguments='{"x":2}'),
@@ -212,12 +220,42 @@ async def test_bad_arguments_are_a_malformed_response(
     assert exc.value.context["type"] == "MalformedResponse"
 
 
-async def test_a_call_cut_before_its_arguments_never_runs(httpx_mock: HTTPXMock) -> None:
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_call_cut_before_its_arguments_never_runs(
+    httpx_mock: HTTPXMock, reason: str, stream: bool
+) -> None:
     cut = _call(index=0, id="a", name="rm", arguments="")
-    _serve(httpx_mock, _event(cut), _event({}, "length"), DONE)
+    if stream:
+        _serve(httpx_mock, _event(cut), _event({}, reason), DONE)
+    else:
+        message = {"role": "assistant", "content": None, **cut}
+        choice = {"index": 0, "message": message, "finish_reason": reason}
+        httpx_mock.add_response(json={"id": "c", "choices": [choice], "usage": None})
     with pytest.raises(LLMError) as exc:
-        await _collect()
+        await (_collect() if stream else _client().complete(_request()))
     assert exc.value.context["type"] == "IncompleteToolCall"
+
+
+async def test_a_call_without_arguments_runs_when_it_is_complete(httpx_mock: HTTPXMock) -> None:
+    call = _call(index=0, id="a", name="now", arguments="")
+    _serve(httpx_mock, _event(call), _event({}, "tool_calls"), DONE)
+    assert (await _collect())[-1].message.tool_calls == [ToolCall(name="now", args={})]
+
+
+async def test_a_name_repeated_after_the_arguments_is_not_a_second_call(
+    httpx_mock: HTTPXMock,
+) -> None:
+    fragments = [_call(name="add", arguments='{"x":1}'), _call(name="add", arguments="")]
+    _serve(httpx_mock, *map(_event, fragments), _event({}, "tool_calls"), DONE)
+    assert (await _collect())[-1].message.tool_calls == [ToolCall(name="add", args={"x": 1})]
+
+
+async def test_the_first_name_of_a_call_stands(httpx_mock: HTTPXMock) -> None:
+    first = _call(index=0, id="a", name="add", arguments='{"x":')
+    later = _call(index=0, name="other", arguments="1}")
+    _serve(httpx_mock, _event(first), _event(later), _event({}, "tool_calls"), DONE)
+    assert (await _collect())[-1].message.tool_calls == [ToolCall(name="add", args={"x": 1})]
 
 
 async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> None:

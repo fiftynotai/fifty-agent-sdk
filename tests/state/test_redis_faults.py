@@ -144,6 +144,34 @@ async def test_read_racing_a_switch_sees_the_old_or_the_new_branch(
     await other.aclose()
 
 
+async def test_a_read_survives_a_head_that_keeps_moving_between_two_forks(
+    store: RedisStateStore, server: fakeredis.FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lists asked for once stay in the next attempts, so the read settles."""
+    other = _store(server)
+    await store.append(_SID, _user("a"))
+    forks = [await store.fork(_SID, 1) for _ in range(2)]
+    await store.switch_branch(_SID, forks[0])
+    execute = Pipeline.execute
+    in_race = False
+    reads = 0
+
+    async def racing_execute(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal in_race, reads
+        result = await execute(self, *args, **kwargs)
+        if not in_race:
+            in_race = True
+            reads += 1
+            await other.switch_branch(_SID, forks[reads % 2])
+            in_race = False
+        return result
+
+    monkeypatch.setattr(Pipeline, "execute", racing_execute)
+    assert await _texts(store) == ["a"]
+    assert reads == 3
+    await other.aclose()
+
+
 async def test_session_with_a_corrupt_registry_entry_can_be_deleted(
     store: RedisStateStore,
 ) -> None:

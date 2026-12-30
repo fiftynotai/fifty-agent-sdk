@@ -121,6 +121,11 @@ _TOOL_CALL = '{"thought": "i", "action": "tool", "tool_name": "rm", "tool_args":
         '{"thought": "o", "action": "final", "answer": "the page\nsays ' + _TOOL_CALL + '"}',
         '{"n": ' + "9" * 5_000 + ', "example": ' + _TOOL_CALL + "}",
         "{'example': " + _TOOL_CALL + "}",
+        '{"thought": "o", "action": "final", "answer": "x",} ' + _TOOL_CALL,
+        '{ /* } */ "note": 1, "example": ' + _TOOL_CALL + " }",
+        '{ // use } here\n "example": ' + _TOOL_CALL + "\n}",
+        '{ // use } here\n "example": ' + _TOOL_CALL,
+        '{ use } "example": ' + _TOOL_CALL + "}",
     ],
 )
 def test_the_object_search_does_not_enter_a_broken_object(text: str) -> None:
@@ -137,6 +142,8 @@ def test_the_object_search_does_not_enter_a_broken_object(text: str) -> None:
         "{'path': '/', 'opts': {}}",
         "{path: /, opts: {}}",
         '{path: /data} {"force": true}',
+        '{ // drop } all\n "opts": {"recursive": true} }',
+        '{cmd: a}b, opts: {"recursive": true}}',
     ],
 )
 def test_a_part_of_broken_arguments_is_never_used(args: str) -> None:

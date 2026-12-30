@@ -176,12 +176,16 @@ async def test_the_probe_status_is_not_blamed_for_a_later_error() -> None:
     assert "status_code" not in exc.value.context
 
 
-async def test_the_probe_status_is_not_blamed_for_a_timeout() -> None:
+@pytest.mark.parametrize("hangs", ["initialize", "tools/call"])
+async def test_a_timeout_reports_no_status_of_another_message(hangs: str) -> None:
+    """The probe before it gets a 400, and so does the cancel notice after it."""
     server = _OldServer()
 
     async def handle(request: httpx2.Request) -> httpx2.Response:
-        if _method(request) == "initialize":
+        if _method(request) == hangs:
             await asyncio.sleep(60)
+        if _method(request) == "notifications/cancelled":
+            return httpx2.Response(400, text="no")
         return server.handle(request)
 
     http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))

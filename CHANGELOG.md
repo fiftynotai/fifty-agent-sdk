@@ -56,6 +56,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not take one; a temperature you set is always sent. (BR-036)
 - A stream that ends without a finish reason and without an error, or in the middle of a
   tool call, no longer passes for a complete one. (BR-034, FR-006)
+- A tool call whose arguments never came because the response was cut off (by the output limit
+  or a content filter) raises `LLMError` with `context["type"] == "IncompleteToolCall"`. It
+  used to run with `{}`. (FR-006)
 
 ### Fixed
 - `ProseModeParser` took time cubic in a run of blank text after `Thought:` (about 4 s for

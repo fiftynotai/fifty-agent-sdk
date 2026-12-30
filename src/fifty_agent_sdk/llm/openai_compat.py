@@ -578,6 +578,8 @@ class _StreamedToolCall:
     id: str | None = None
     name: str = ""
     arguments: str = ""
+    may_repeat: bool = False
+    """Whether it can be the previous call's name sent again, not a new call."""
 
 
 class _StreamedToolCalls:
@@ -606,6 +608,7 @@ class _StreamedToolCalls:
             call = self._find(
                 getattr(fragment, "index", None), getattr(fragment, "id", None) or None, name
             )
+            # The first name stands: some servers repeat it on every fragment.
             call.name = call.name or name
             call.arguments += getattr(function, "arguments", None) or ""
 
@@ -613,7 +616,9 @@ class _StreamedToolCalls:
         if index is None:
             call = self.calls[-1] if self.calls else None
             if call is not None and name and call_id is None and _is_json(call.arguments):
-                call = None  # The last call is complete, so this name starts another.
+                # The last call is complete, so this name starts another.
+                self.calls.append(_StreamedToolCall(may_repeat=name == call.name))
+                return self.calls[-1]
         else:
             call = self._by_index.get(index)
         if call is None or (name and call_id is not None and call.id not in (None, call_id)):
@@ -623,6 +628,21 @@ class _StreamedToolCalls:
             self._by_index[index] = call
         call.id = call.id or call_id
         return call
+
+    def finished(self) -> list[_StreamedToolCall]:
+        """The calls to run, without a repeated name that brought no arguments."""
+        return [call for call in self.calls if call.arguments or not call.may_repeat]
+
+
+_CUT_TOOL_CALL = "The response was cut off inside a tool call."
+
+
+def _is_cut(arguments: str | None, finish_reason: FinishReason) -> bool:
+    """Whether the last tool call lost its arguments when the response was cut off.
+
+    Empty arguments otherwise mean ``{}``, so the tool would run without them.
+    """
+    return not arguments and finish_reason not in ("stop", "tool_calls")
 
 
 def _is_json(text: str) -> bool:
@@ -894,9 +914,10 @@ class OpenAICompatibleClient(_OpenAIClient):
         ``message.tool_calls``, assembled from their fragments. A stream that
         breaks off after the finish reason still yields it. One that ends
         without a finish reason while tool calls are arriving raises
-        :class:`LLMError` with ``context["type"] == "IncompleteStream"``. A call
-        cut off by the output limit before its arguments raises
-        ``"IncompleteToolCall"``.
+        :class:`LLMError` with ``context["type"] == "IncompleteStream"``. A
+        response cut off (by the output limit or a filter) before the last
+        call's arguments raises ``"IncompleteToolCall"``, here and in
+        :meth:`complete`.
 
         Non-event-stream responses (BR-021)
             A 200 whose media type is not ``text/event-stream`` (a missing
@@ -1061,13 +1082,12 @@ class OpenAICompatibleClient(_OpenAIClient):
                     },
                 )
             if held is not None:
-                if held.finish_reason == "length" and calls.calls and not calls.calls[-1].arguments:
-                    # An empty string would map to `{}` and run the tool.
+                if calls.calls and _is_cut(calls.calls[-1].arguments, held.finish_reason):
                     raise LLMError(
-                        "The output limit was reached inside a tool call.",
+                        _CUT_TOOL_CALL,
                         context={"model": model, "type": "IncompleteToolCall", "phase": "stream"},
                     )
-                tool_calls = self._map_stream_tool_calls(calls.calls, model=model)
+                tool_calls = self._map_stream_tool_calls(calls.finished(), model=model)
                 yield held.model_copy(
                     update={
                         "message": held.message.model_copy(update={"tool_calls": tool_calls}),
@@ -1377,7 +1397,12 @@ class OpenAICompatibleClient(_OpenAIClient):
             content = sdk_message.content if sdk_message.content is not None else ""
             finish_reason = cls._normalize_finish_reason(choice.finish_reason)
             usage = cls._map_usage(raw.usage)
-            tool_calls = cls._map_tool_calls(getattr(sdk_message, "tool_calls", None), model=model)
+            raw_calls = getattr(sdk_message, "tool_calls", None)
+            if raw_calls and _is_cut(raw_calls[-1].function.arguments, finish_reason):
+                raise LLMError(
+                    _CUT_TOOL_CALL, context={"model": model, "type": "IncompleteToolCall"}
+                )
+            tool_calls = cls._map_tool_calls(raw_calls, model=model)
             # BR-023: built inside the `try`, so a field of the wrong JSON type
             # reaches the arm below instead of escaping complete() raw.
             return ChatResponse(
