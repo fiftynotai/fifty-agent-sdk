@@ -123,7 +123,7 @@ _TOOL_CALL = '{"thought": "i", "action": "tool", "tool_name": "rm", "tool_args":
         "{'example': " + _TOOL_CALL + "}",
     ],
 )
-def test_a_tool_call_inside_a_broken_object_never_runs(text: str) -> None:
+def test_the_object_search_does_not_enter_a_broken_object(text: str) -> None:
     """It is nested or quoted, for example from a page the model read."""
     with pytest.raises(ParserError):
         JsonModeParser().parse(text)
@@ -136,6 +136,7 @@ def test_a_tool_call_inside_a_broken_object_never_runs(text: str) -> None:
         '{"path": "/data", "filter": {"name": "x"}',
         "{'path': '/', 'opts': {}}",
         "{path: /, opts: {}}",
+        '{path: /data} {"force": true}',
     ],
 )
 def test_a_part_of_broken_arguments_is_never_used(args: str) -> None:

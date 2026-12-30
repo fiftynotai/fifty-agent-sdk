@@ -16,8 +16,9 @@ Tool modes (FR-001)
     ``role="tool"`` reply always follows an assistant turn whose
     ``tool_calls`` carry its id. When ``tool_mode`` is omitted the loop
     sends the same request bodies (same keys, values and JSON types) and
-    system prompt as 1.7.0, including the four independent knobs; the one
-    event-level change is ``ThoughtEvent.text`` on native tool turns (see
+    system prompt as 1.7.0, including the four independent knobs, apart
+    from the changes 2.0.0 makes (see the CHANGELOG); before those, the one
+    event-level change was ``ThoughtEvent.text`` on native tool turns (see
     CHANGELOG).
 
 Request options (FR-002)
@@ -26,7 +27,8 @@ Request options (FR-002)
     ``_build_request`` call site: tool steps, parser-retry and
     require-tool-before-final re-asks, native and streamed turns. With both
     kwargs omitted the loop sends the same request bodies as 1.8.0 (same keys,
-    values and JSON types). The two are independent: setting
+    values and JSON types), apart from the changes 2.0.0 makes (see the
+    CHANGELOG). The two are independent: setting
     ``reasoning_effort`` never drops or changes ``temperature``.
 
 Interventions (FR-003)
@@ -41,8 +43,8 @@ Interventions (FR-003)
     in the working list for the rest of the run and are never persisted.
     With ``interventions`` omitted the loop sends the same request bodies
     (same keys, values and JSON types) and emits the same event stream as
-    1.9.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
-    ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0); see
+    1.9.0 (timestamps and minted ids aside, and apart from the
+    changes 2.0.0 makes, see the CHANGELOG); see
     :mod:`fifty_agent_sdk.interventions` for the contract.
 
 Skills (FR-004)
@@ -67,8 +69,8 @@ Skills (FR-004)
     Runner never persists either. With ``skills`` omitted, or an empty
     ``SkillSet``, the loop sends the same request bodies (same keys, values
     and JSON types), the same system prompt and the same event stream as
-    1.11.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
-    ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0). That statement compares with
+    1.11.0 (timestamps and minted ids aside, and apart from the
+    changes 2.0.0 makes, see the CHANGELOG). That statement compares with
     1.11.0, which already has every change the seven scope paragraphs below
     describe (BR-020 to BR-028, changes since 1.10.1), so those scopes do not
     apply to it; they scope the statements that compare with 1.7.0, 1.8.0
@@ -882,8 +884,8 @@ class AgentLoop:
             default) no hook is called and no extra argument copy or per-call
             carrier is made, and the loop sends the same request bodies (same
             keys, values and JSON types) and emits the same event stream as
-            1.9.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
-            ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0).
+            1.9.0 (timestamps and minted ids aside, and apart from the
+            changes 2.0.0 makes, see the CHANGELOG).
         tool_mode: FR-001. A :class:`fifty_agent_sdk.tool_mode.ToolMode` (or
             its string value) that configures the parser, output format,
             tool-result role, tool declaration and parser-retry reminder
@@ -892,8 +894,9 @@ class AgentLoop:
             ``tool_message_role``, ``SafetyConfig.native_tools_enabled``)
             whose value belongs to another mode raises :class:`ValueError`.
             ``None`` (default) sends the same request bodies and system
-            prompt as 1.7.0 (same keys, values and JSON types); the one
-            event-level change is ``ThoughtEvent.text`` on native tool
+            prompt as 1.7.0 (same keys, values and JSON types), apart from
+            the changes 2.0.0 makes (see the CHANGELOG); before those, the
+            one event-level change was ``ThoughtEvent.text`` on native tool
             turns (see CHANGELOG).
         reasoning_effort: FR-002. A provider reasoning level such as
             ``"low"``, ``"medium"`` or ``"high"`` (a lowercase token; which
@@ -905,13 +908,15 @@ class AgentLoop:
             ends the run on the first call with an ``ErrorEvent`` and the
             fallback ``FinalEvent``. The string ``"none"`` is a level and is
             sent; ``None`` (default) omits it and sends the same request
-            bodies as 1.8.0 (same keys, values and JSON types). There is no
+            bodies as 1.8.0 (same keys, values and JSON types), apart from
+            the changes 2.0.0 makes (see the CHANGELOG). There is no
             per-run override: use a direct ``ChatRequest`` or an
             :class:`~fifty_agent_sdk.llm.protocol.LLMClient` wrapper for
             per-request values. Independent of ``tool_mode``.
         temperature: FR-002. Omitted (the default), the loop keeps sending
             ``temperature`` ``0.0`` as in 1.8.0 (the same request bodies:
-            same keys, values and JSON types). A
+            same keys, values and JSON types), apart from the changes 2.0.0
+            makes (see the CHANGELOG). A
             number in ``[0.0, 2.0]`` is sent on every request this loop
             builds. ``None`` OMITS the key from every request, for providers
             or models that reject sampling parameters; it means "leave it
@@ -937,8 +942,8 @@ class AgentLoop:
             as ``None``. With ``None`` (the default) the loop sends the same
             request bodies (same keys, values and JSON types), the same
             system prompt and the same event stream as 1.11.0 (timestamps
-            and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
-            ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0). The module docstring's BR-020 to BR-028
+            and minted ids aside, and apart from the
+            changes 2.0.0 makes, see the CHANGELOG). The module docstring's BR-020 to BR-028
             scope paragraphs do not apply to this statement: they describe
             changes since 1.10.1, which 1.11.0 already has (see "Skills
             (FR-004)").
@@ -1004,7 +1009,7 @@ class AgentLoop:
         # read directly (parser required, role "tool", native behaviour keyed
         # on `safety.native_tools_enabled`, the stream/native ValueError
         # verbatim) — so omitting it sends the same request bodies as 1.7.0
-        # (AC-3: content pinned by tests/loop/test_legacy_golden.py; key order
+        # apart from the changes 2.0.0 makes (AC-3: content pinned by tests/loop/test_legacy_golden.py; key order
         # by the unchanged _build_body).
         resolved = _resolve_tool_mode(
             tool_mode=tool_mode,

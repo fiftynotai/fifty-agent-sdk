@@ -142,7 +142,7 @@ _PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"""\{[^{}"']*\}""")
 
 
 def _find_object(
-    text: str, max_depth: int, accept: Callable[[dict[str, Any]], bool]
+    text: str, max_depth: int, accept: Callable[[dict[str, Any]], bool] | None = None
 ) -> dict[str, Any] | None:
     """Return the JSON object in ``text`` that ``accept`` approves, or ``None``.
 
@@ -158,7 +158,8 @@ def _find_object(
     Args:
         text: The text to search.
         max_depth: Deepest nesting to decode (BR-019).
-        accept: Whether a decoded object is the wanted one.
+        accept: Whether a decoded object is the wanted one. ``None`` takes the
+            first object and steps over nothing, not even a placeholder.
     """
     start = text.find("{")
     for _attempt in range(_MAX_OBJECT_STARTS):
@@ -168,11 +169,11 @@ def _find_object(
             decoded, end = _DECODER.raw_decode(text, start)
         except (ValueError, RecursionError):
             placeholder = _PLACEHOLDER_RE.match(text, start)
-            if placeholder is None:
+            if accept is None or placeholder is None:
                 return None
             end = placeholder.end()
         else:
-            if accept(decoded):
+            if accept is None or accept(decoded):
                 return decoded if "{" not in text[end:] else None
         start = text.find("{", end)
     return None

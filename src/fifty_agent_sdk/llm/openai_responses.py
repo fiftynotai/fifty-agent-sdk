@@ -18,11 +18,11 @@ Errors
     Failures are :class:`~fifty_agent_sdk.errors.LLMError` with the same
     ``context`` keys and types as
     :class:`~fifty_agent_sdk.llm.openai_compat.OpenAICompatibleClient`,
-    ``"ContextLengthExceeded"`` included. Three types are this client's own:
-    ``"ResponseFailed"`` (OpenAI reported the response as failed; its error
-    code is ``context["code"]``), ``"IncompleteToolCall"`` (the output limit
-    cut a tool call short) and ``"IncompleteStream"`` (the stream ended before
-    the response did).
+    ``"ContextLengthExceeded"`` included. ``"ResponseFailed"`` is this
+    client's own (OpenAI reported the response as failed; its error code is
+    ``context["code"]``). ``"IncompleteToolCall"`` (the output limit cut a
+    tool call short) and ``"IncompleteStream"`` (the stream ended early) are
+    also raised by the Chat client's ``stream()``.
 """
 
 from __future__ import annotations
@@ -289,7 +289,7 @@ class OpenAIResponsesClient(_OpenAIClient):
             # No output at all is malformed (`list(None)`); an empty one is not.
             output = list(raw.output or items or raw.output)
             texts, refused = _texts(output)
-            calls = self._map_calls(output, model=model)
+            calls = self._map_calls(output, model=model, phase=phase)
             replayed = self._provider_items(output)
             usage = _usage(raw.usage)
             finish: FinishReason = "tool_calls" if calls else "stop"
@@ -300,7 +300,7 @@ class OpenAIResponsesClient(_OpenAIClient):
         except (AttributeError, KeyError, TypeError, ValidationError) as e:
             raise LLMError(
                 f"Malformed provider response: {type(e).__name__}",
-                context={"model": model, "type": "MalformedResponse"},
+                context=_context(model, "MalformedResponse", phase),
             ) from e
         return ChatResponse(
             message=ChatMessage(
@@ -314,19 +314,19 @@ class OpenAIResponsesClient(_OpenAIClient):
         )
 
     @staticmethod
-    def _map_calls(output: list[Any], *, model: str) -> list[ToolCall] | None:
+    def _map_calls(output: list[Any], *, model: str, phase: str | None) -> list[ToolCall] | None:
         """Map the ``function_call`` items, with the checks of the Chat Completions client."""
         raw = [item for item in output if item.type == "function_call"]
         for item in raw:
             if item.status == "incomplete":
                 raise LLMError(
                     "The output limit was reached inside a tool call.",
-                    context={"model": model, "type": "IncompleteToolCall"},
+                    context=_context(model, "IncompleteToolCall", phase),
                 )
             if not item.call_id:
                 raise LLMError(
                     "The provider sent a tool call without a call_id.",
-                    context={"model": model, "type": "MalformedResponse"},
+                    context=_context(model, "MalformedResponse", phase),
                 )
         return OpenAICompatibleClient._map_tool_calls(
             [SimpleNamespace(id=item.call_id, function=item) for item in raw], model=model
@@ -560,6 +560,11 @@ def _api_error(error: APIError, *, model: str, phase: str | None = None) -> LLME
     if not isinstance(error, (APITimeoutError, APIConnectionError, RateLimitError)):
         context = _classify(context, full_text, getattr(error, "code", None))
     return LLMError(message, context=context)
+
+
+def _context(model: str, type_: str, phase: str | None) -> dict[str, Any]:
+    """Error context, with ``phase`` only for a streamed response."""
+    return {"model": model, "type": type_, **({"phase": phase} if phase else {})}
 
 
 def _failed(error: Any, *, model: str, phase: str | None = None) -> LLMError:  # noqa: ANN401 - SDK shape is opaque

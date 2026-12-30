@@ -894,7 +894,9 @@ class OpenAICompatibleClient(_OpenAIClient):
         ``message.tool_calls``, assembled from their fragments. A stream that
         breaks off after the finish reason still yields it. One that ends
         without a finish reason while tool calls are arriving raises
-        :class:`LLMError` with ``context["type"] == "IncompleteStream"``.
+        :class:`LLMError` with ``context["type"] == "IncompleteStream"``. A call
+        cut off by the output limit before its arguments raises
+        ``"IncompleteToolCall"``.
 
         Non-event-stream responses (BR-021)
             A 200 whose media type is not ``text/event-stream`` (a missing

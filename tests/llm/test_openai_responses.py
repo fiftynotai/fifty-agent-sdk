@@ -469,6 +469,7 @@ async def test_malformed_output_items(httpx_mock: HTTPXMock, stream: bool, item:
     with pytest.raises(LLMError) as exc:
         await _call(_client(), _request(), stream=stream)
     assert exc.value.context["type"] == "MalformedResponse"
+    assert exc.value.context.get("phase") == ("stream" if stream else None)
 
 
 @both
@@ -492,6 +493,7 @@ async def test_a_call_cut_by_the_output_limit_never_runs(
     with pytest.raises(LLMError) as exc:
         await _call(_client(), _request(), stream=stream)
     assert exc.value.context["type"] == "IncompleteToolCall"
+    assert exc.value.context.get("phase") == ("stream" if stream else None)
 
 
 @both

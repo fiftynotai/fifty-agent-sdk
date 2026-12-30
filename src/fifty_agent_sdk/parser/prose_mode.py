@@ -260,13 +260,13 @@ class ProseModeParser:
         except ParserError as exc:
             if isinstance(exc.__cause__, RecursionError):
                 raise
-            found = _find_object(body, MAX_TOOL_ARGS_DEPTH, lambda _obj: True)
+            found = _find_object(body, MAX_TOOL_ARGS_DEPTH)
             if found is None:
                 raise
             return found
         if isinstance(recovered, dict):
             return recovered
-        found = _find_object(body, MAX_TOOL_ARGS_DEPTH, lambda _obj: True)
+        found = _find_object(body, MAX_TOOL_ARGS_DEPTH)
         return recovered if found is None else found
 
     def _recover_candidate(
