@@ -291,7 +291,7 @@ class OpenAIResponsesClient(_OpenAIClient):
             # No output at all is malformed (`list(None)`); an empty one is not.
             output = list(raw.output or items or raw.output)
             texts, refused = _texts(output)
-            calls = self._map_calls(output, model=model, phase=phase)
+            calls = self._map_calls(output, model=model, phase=phase, cut=status == "incomplete")
             replayed = self._provider_items(output)
             usage = _usage(raw.usage)
             finish: FinishReason = "tool_calls" if calls else "stop"
@@ -316,11 +316,14 @@ class OpenAIResponsesClient(_OpenAIClient):
         )
 
     @staticmethod
-    def _map_calls(output: list[Any], *, model: str, phase: str | None) -> list[ToolCall] | None:
+    def _map_calls(
+        output: list[Any], *, model: str, phase: str | None, cut: bool
+    ) -> list[ToolCall] | None:
         """Map the ``function_call`` items, with the checks of the Chat Completions client."""
         raw = [item for item in output if item.type == "function_call"]
         for item in raw:
-            if item.status == "incomplete":
+            lost = cut and item is raw[-1] and not item.arguments
+            if lost or item.status == "incomplete":
                 raise LLMError(
                     _CUT_TOOL_CALL,
                     context=_context(model, "IncompleteToolCall", phase),
@@ -463,31 +466,39 @@ def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -
 
     That is commentary before a tool call, or everything when the server sent
     no deltas. It follows the streamed text, whatever its place in ``output``.
-    Streamed text is recognised by its index, then by what it says, because a
-    compatible server can number its deltas differently.
     """
     texts, _ = _texts(output)
-    left = dict(streamed)
+    places = _places(texts, streamed)
     rest = ""
-    own = {n: n for n, text in texts.items() if n in left and text.startswith(left[n])}
-    unsent: list[tuple[int, str]] = []
-    # Every message claims its own index before any claims another's.
-    for position in sorted(texts, key=lambda n: n not in own):
-        text = texts[position]
-        match = own.get(position)
-        if match is None:
-            match = next((n for n in left if text.startswith(left[n])), None)
-        if match is None:
-            unsent.append((position, text))
-            continue
-        sent = left.pop(match)
-        if match == last:
-            rest = text[len(sent) :]
-    for position, text in unsent:
-        # What is left here was streamed with other words; it is not sent twice.
-        if left.pop(position, None) is None:
+    if last is not None and texts.get(places[last], "").startswith(streamed[last]):
+        rest = texts[places[last]][len(streamed[last]) :]
+    for position, text in texts.items():
+        if position not in places.values():
             rest += (_MESSAGE_SEPARATOR if streamed or rest else "") + text
     return rest
+
+
+def _places(texts: dict[int, str], streamed: dict[int, str]) -> dict[int, int]:
+    """Where each streamed message is in the final output.
+
+    That is its own index when every message there starts with what was
+    streamed. A compatible server can number its deltas differently; then the
+    messages are found by their text, in the order they were streamed. One
+    that is not found keeps its index, so it is not sent twice. Text alone
+    cannot always tell messages with the same start apart, so with such
+    a server one can still, rarely, be repeated or left out.
+    """
+    if all(texts.get(n, "").startswith(sent) for n, sent in streamed.items()):
+        return {n: n for n in streamed}
+    places: dict[int, int] = {}
+    after = -1
+    for n, sent in sorted(streamed.items()):
+        later = [p for p in texts if p > after]
+        same = [p for p in later if texts[p] == sent]
+        found = same or [p for p in later if texts[p].startswith(sent)]
+        places[n] = found[0] if found else n
+        after = found[0] if found else after
+    return places
 
 
 def _incomplete_reason(raw: Any) -> FinishReason:  # noqa: ANN401 - SDK shape is opaque

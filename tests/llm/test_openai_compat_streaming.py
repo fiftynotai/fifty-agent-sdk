@@ -255,6 +255,14 @@ async def test_a_call_without_arguments_runs_when_it_is_complete(
     assert response.message.tool_calls == [ToolCall(name="now", args={})]
 
 
+async def test_a_call_with_all_its_arguments_survives_the_output_limit(
+    httpx_mock: HTTPXMock,
+) -> None:
+    call = _call(index=0, id="a", name="add", arguments='{"x":1}')
+    _serve(httpx_mock, _event(call), _event({}, "length"), DONE)
+    assert (await _collect())[-1].message.tool_calls == [ToolCall(name="add", args={"x": 1})]
+
+
 async def test_another_call_without_arguments_is_kept(httpx_mock: HTTPXMock) -> None:
     fragments = [_call(name="add", arguments='{"x":1}'), _call(name="now", arguments="")]
     _serve(httpx_mock, *map(_event, fragments), _event({}, "tool_calls"), DONE)

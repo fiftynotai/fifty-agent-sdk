@@ -396,8 +396,32 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
             [_message("OK, checking.", phase="commentary"), _message("OK"), _function_call()],
             "\n\nOK, checking.",
         ),
+        (
+            [(1, "OK")],
+            [_message("OK, checking.", phase="commentary"), _message("OK!"), _function_call()],
+            "!\n\nOK, checking.",
+        ),
+        (
+            [(2, "OK")],
+            [_message("OK, checking.", phase="commentary"), _message("OK"), _function_call()],
+            "\n\nOK, checking.",
+        ),
+        ([(1, "a"), (2, "a")], [_message("a"), _message("a")], ""),
+        ([(1, "OK"), (2, "OK, done.")], [_message("OK"), _message("OK, done.")], ""),
+        ([(0, "a"), (1, "b")], [REASONING, _message("a"), REASONING, _message("bc")], "c"),
     ],
-    ids=["cut-short", "other-index", "index-of-another", "other-words", "same-start"],
+    ids=[
+        "cut-short",
+        "other-index",
+        "index-of-another",
+        "other-words",
+        "same-start",
+        "same-start-cut-short",
+        "same-start-shifted",
+        "same-text-shifted",
+        "shifted",
+        "messages-only",
+    ],
 )
 async def test_the_last_chunk_adds_only_what_the_deltas_left_out(
     httpx_mock: HTTPXMock, deltas: list[tuple[int, str]], output: list[Any], rest: str
@@ -507,11 +531,35 @@ async def test_connection_errors(httpx_mock: HTTPXMock, stream: bool) -> None:
 
 
 @both
-async def test_a_call_cut_by_the_output_limit_never_runs(
+async def test_a_call_with_all_its_arguments_survives_the_output_limit(
     httpx_mock: HTTPXMock, stream: bool
 ) -> None:
+    whole = _response(
+        _function_call(arguments='{"x":1}'),
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    _reply(httpx_mock, whole, stream=stream)
+    _, response = await _call(_client(), _request(), stream=stream)
+    assert [call.args for call in response.message.tool_calls or []] == [{"x": 1}]
+
+
+@both
+async def test_a_call_without_arguments_runs_when_it_is_complete(
+    httpx_mock: HTTPXMock, stream: bool
+) -> None:
+    _reply(httpx_mock, _response(_function_call(arguments="")), stream=stream)
+    _, response = await _call(_client(), _request(), stream=stream)
+    assert [call.args for call in response.message.tool_calls or []] == [{}]
+
+
+@both
+@pytest.mark.parametrize("fields", [{"status": "incomplete"}, {"arguments": ""}])
+async def test_a_call_cut_by_the_output_limit_never_runs(
+    httpx_mock: HTTPXMock, stream: bool, fields: dict[str, str]
+) -> None:
     cut = _response(
-        _function_call(status="incomplete"),
+        _function_call(**fields),
         status="incomplete",
         incomplete_details={"reason": "max_output_tokens"},
     )
