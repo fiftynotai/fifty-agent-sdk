@@ -301,7 +301,7 @@ class SqlAuditSink:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name and
+                SQLAlchemy or driver exception class name and
                 ``context["operation"]`` is ``"record"``.
         """
         try:

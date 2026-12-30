@@ -16,11 +16,14 @@ Consumes the JSON envelope shape locked in
 Parsing is strict: an unknown top-level key or wrong ``action`` value raises
 :class:`fifty_agent_sdk.errors.ParserError` with ``error_phase="schema_validation"``.
 
-The parser performs **exactly one** syntactic recovery pass when
+The parser performs one syntactic recovery pass when
 ``json.loads`` fails on the raw input, or (BR-019) when the raw input nests
 too deeply to be decoded — it strips Markdown code fences (` ``` `
 or ` ```json `) and/or slices between the first ``{`` and the last ``}``, then
-re-attempts decoding. Schema-validation failures are *not* retried.
+re-attempts decoding. When that yields no valid envelope, a last search
+decodes whole top-level objects from their opening brace (BR-033;
+:func:`_find_object`). It never looks inside an object it cannot decode.
+JSON that decodes on the first try and fails the schema is *not* retried.
 
 The :func:`_strip_code_fences` helper is shared with
 :mod:`fifty_agent_sdk.parser.prose_mode` so the prose parser can recover JSON in
@@ -134,6 +137,9 @@ _MAX_OBJECT_STARTS: Final[int] = 8
 
 _DECODER: Final = json.JSONDecoder()
 
+_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"""\{[^{}"']*\}""")
+"""A brace pair in prose, such as ``{name}``: no quotes and nothing nested."""
+
 
 def _find_object(
     text: str, max_depth: int, accept: Callable[[dict[str, Any]], bool]
@@ -144,7 +150,10 @@ def _find_object(
     code fence inside one of its strings does not cut it short (BR-033). Runs
     only after :func:`_strip_code_fences` found nothing usable. An object
     followed by another opening brace is refused, because the text may then
-    hold a second, conflicting object.
+    hold a second, conflicting object. When an object cannot be decoded, the
+    search stops: the next brace may be inside it, and a nested or quoted
+    object is not what the model asked for. Only a :data:`_PLACEHOLDER_RE`
+    is stepped over.
 
     Args:
         text: The text to search.
@@ -155,11 +164,13 @@ def _find_object(
     for _attempt in range(_MAX_OBJECT_STARTS):
         if start == -1 or json_nesting_exceeds(text[start:], max_depth):
             return None
-        end = start + 1
         try:
             decoded, end = _DECODER.raw_decode(text, start)
         except (ValueError, RecursionError):
-            pass
+            placeholder = _PLACEHOLDER_RE.match(text, start)
+            if placeholder is None:
+                return None
+            end = placeholder.end()
         else:
             if accept(decoded):
                 return decoded if "{" not in text[end:] else None

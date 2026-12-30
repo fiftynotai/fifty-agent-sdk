@@ -725,7 +725,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name.
+                SQLAlchemy or driver exception class name.
             UnicodeEncodeError: If ``session_id`` holds a surrogate code
                 point (not wrapped; measured on SQLite through aiosqlite,
                 Postgres not measured).
@@ -812,7 +812,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name (e.g.,
+                SQLAlchemy or driver exception class name (e.g.,
                 ``"IntegrityError"`` if a hypothetical race reached the
                 unique-constraint check).
             pydantic_core.PydanticSerializationError: If pydantic cannot
@@ -918,7 +918,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name.
+                SQLAlchemy or driver exception class name.
         """
         lock = await self._get_session_lock(session_id)
         try:

@@ -55,7 +55,7 @@ Atomicity
     Every state mutation and its optional whole-session TTL refresh execute in
     one ``MULTI``/``EXEC`` transaction. Optimistic ``WATCH`` covers the branch
     registry, active pointer, and all enumerated message lists; sustained
-    contention fails after three attempts through the normal
+    contention fails after ten attempts through the normal
     :class:`StateStoreError` wrapping contract.
 
 Text UTF-8 cannot encode (BR-025)
@@ -451,8 +451,9 @@ class RedisStateStore:
         reading them one after another could combine two states: a fork that
         was switched to between the two reads looked unknown, and the read
         fell back to the trunk (BR-032). Each ``MULTI`` here reads the
-        metadata together with the lists the previous metadata asked for, and
-        the result counts only when the metadata did not change in between.
+        metadata together with the lists asked for so far, and the result
+        counts only when that ``MULTI`` read every list its own metadata asks
+        for.
 
         Args:
             session_id: Opaque session identifier.
@@ -463,7 +464,7 @@ class RedisStateStore:
             The snapshot and ``{branch_id: command reply}``.
 
         Raises:
-            WatchError: If the metadata changed on every attempt.
+            WatchError: If every attempt needed a list it had not read.
         """
         trunk_key = self._msgs_key(session_id, TRUNK_BRANCH_ID)
         branches_key = self._branches_key(session_id)
@@ -489,7 +490,7 @@ class RedisStateStore:
             needed = tuple(choose(snapshot))
             if set(needed) <= set(wanted):
                 return snapshot, dict(zip(wanted, replies, strict=True))
-            wanted = needed
+            wanted = tuple(dict.fromkeys((*wanted, *needed)))
         raise WatchError("session branches changed during every read attempt")
 
     @staticmethod

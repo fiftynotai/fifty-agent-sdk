@@ -42,6 +42,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `"stop"` whatever happened. (BR-034)
 
 ### Changed
+- Keys that the MCP specification does not define are no longer kept on a tool result's
+  content blocks. (MG-001)
 - `LLMClient.stream` contract: when the model calls tools, the final chunk carries the
   complete `message.tool_calls`, and the loop calls `aclose()` on the iterator once it has
   that chunk or its consumer stops. (FR-006)

@@ -84,7 +84,7 @@ def _split_tool(text: str) -> tuple[str, str, str] | None:
                 line_end = len(text)
             line_header = _ACTION_INPUT_RE.match(text, _skip_space(text, line_end))
         header = line_header
-        tool = text[name_start:line_end]
+        name_end = line_end
         if header is None:
             # A blank name on the "Action:" line: only whitespace, with a line
             # break somewhere after its first non-newline character.
@@ -92,10 +92,10 @@ def _split_tool(text: str) -> tuple[str, str, str] | None:
             gap = text[action.end() : name_start].lstrip("\n")
             if header is None or "\n" not in gap:
                 continue
-            tool = ""
+            name_end = name_start
         return (
             text[start.end() : action.start()].strip(),
-            tool.strip(),
+            text[name_start:name_end].strip(),
             text[header.end() :].strip(),
         )
     return None

@@ -588,7 +588,7 @@ async def test_append_wraps_redis_error(
 async def test_delete_wraps_redis_error(
     store: RedisStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A RedisError from DEL surfaces as a wrapped StateStoreError."""
+    """A RedisError from the delete transaction surfaces as a wrapped StateStoreError."""
 
     def boom(*_args: object, **_kwargs: object) -> object:
         raise RedisError("del failed")

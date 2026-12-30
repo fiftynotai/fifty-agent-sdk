@@ -1,7 +1,7 @@
 """MCP (Model Context Protocol) client surface.
 
 This subpackage wraps the official ``mcp`` Python SDK
-(``mcp>=1.27.0,<2.0.0``): :class:`fifty_agent_sdk.mcp.client.MCPClient` drives a
+(``mcp>=2.4.0,<3.0.0``): :class:`fifty_agent_sdk.mcp.client.MCPClient` drives a
 :class:`mcp.Client` over Streamable HTTP. The protocol wire, envelope
 correlation, session-id handling, and handshake are owned by ``mcp``; this
 package contributes the fifty-agent-sdk-facing contract (typed
