@@ -168,7 +168,9 @@ class OpenAIResponsesClient(_OpenAIClient):
         The last chunk carries the finish reason, the usage and the complete
         ``message.tool_calls``. Text the model marks as commentary is not
         streamed; if the turn ends in tool calls it comes with the last chunk,
-        after any text that was.
+        after any text that was. Text the server sent no deltas for comes there
+        too, but is left out if the server's numbering of its deltas does not
+        match its messages.
 
         Args:
             request: The chat request.
@@ -190,7 +192,8 @@ class OpenAIResponsesClient(_OpenAIClient):
         streamed: dict[int, str] = {}
         speaking: int | None = None
         commentary: set[int] = set()
-        items: list[Any] = []
+        held: dict[int, str] = {}
+        items: list[tuple[int, Any]] = []
         try:
             async for event in _events(stream, model=model):
                 kind = getattr(event, "type", None)
@@ -198,9 +201,12 @@ class OpenAIResponsesClient(_OpenAIClient):
                     if getattr(event.item, "phase", None) == "commentary":
                         commentary.add(event.output_index)
                 elif kind == "response.output_item.done":
-                    items.append(event.item)
+                    items.append((event.output_index, event.item))
                 elif kind in ("response.output_text.delta", "response.refusal.delta"):
-                    if not event.delta or event.output_index in commentary:
+                    if not event.delta:
+                        continue
+                    if event.output_index in commentary:
+                        held[event.output_index] = held.get(event.output_index, "") + event.delta
                         continue
                     text = event.delta
                     if speaking not in (None, event.output_index):
@@ -211,10 +217,13 @@ class OpenAIResponsesClient(_OpenAIClient):
                     )
                     yield _chunk(text)
                 elif kind in ("response.completed", "response.incomplete", "response.failed"):
+                    listed = [item for _, item in items]
                     final = self._map_response(
-                        event.response, model=model, items=items, phase="stream"
+                        event.response, model=model, items=listed, phase="stream"
                     )
-                    rest = _unstreamed(event.response.output or items, streamed, speaking)
+                    rest = _unstreamed(
+                        event.response.output or listed, dict(items), streamed, speaking, held
+                    )
                     yield final.model_copy(
                         update={"message": final.message.model_copy(update={"content": rest})}
                     )
@@ -290,7 +299,7 @@ class OpenAIResponsesClient(_OpenAIClient):
         try:
             # No output at all is malformed (`list(None)`); an empty one is not.
             output = list(raw.output or items or raw.output)
-            texts, refused = _texts(output)
+            texts, refused = _texts(dict(enumerate(output)), final_only=_drops_commentary(output))
             calls = self._map_calls(output, model=model, phase=phase, cut=status == "incomplete")
             replayed = self._provider_items(output)
             usage = _usage(raw.usage)
@@ -436,75 +445,63 @@ def _text_format(response_format: dict[str, Any]) -> dict[str, Any]:
 # ----------------------------------------------------------------------
 
 
-def _texts(output: list[Any]) -> tuple[dict[int, str], bool]:
+def _texts(output: dict[int, Any], *, final_only: bool) -> tuple[dict[int, str], bool]:
     """The text of each output message by position, and whether the model refused.
 
-    When the model marks a final answer and calls no tool, its commentary is
-    left out.
+    ``final_only`` leaves out what is not marked as a final answer.
     """
-    messages = [(n, item) for n, item in enumerate(output) if item.type == "message"]
-    final = [(n, m) for n, m in messages if getattr(m, "phase", None) == "final_answer"]
-    if final and not any(item.type == "function_call" for item in output):
-        messages = final
-    texts = {n: text for n, m in messages if (text := _text(m))}
-    return texts, any(part.type == "refusal" for _, m in messages for part in m.content)
+    messages = [(n, item) for n, item in output.items() if item.type == "message"]
+    if final_only:
+        messages = [(n, m) for n, m in messages if getattr(m, "phase", None) == "final_answer"]
+    refused = False
+    texts: dict[int, str] = {}
+    for position, message in messages:
+        text = ""
+        for part in message.content:
+            if part.type == "refusal":
+                refused = True
+                text += part.refusal
+            elif part.type == "output_text":
+                text += part.text
+        if text:
+            texts[position] = text
+    return texts, refused
 
 
-def _text(message: Any) -> str:  # noqa: ANN401 - SDK shape is opaque
-    """The text of one output message, a refusal included."""
-    text = ""
-    for part in message.content:
-        if part.type == "refusal":
-            text += part.refusal
-        elif part.type == "output_text":
-            text += part.text
-    return text
+def _drops_commentary(output: list[Any]) -> bool:
+    """Whether only the final answer counts: the model marks one and calls no tool."""
+    final = any(getattr(item, "phase", None) == "final_answer" for item in output)
+    return final and not any(item.type == "function_call" for item in output)
 
 
-def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -> str:
-    """The text the deltas did not bring, to send with the last chunk.
+def _unstreamed(
+    output: list[Any],
+    done: dict[int, Any],
+    streamed: dict[int, str],
+    last: int | None,
+    held: dict[int, str],
+) -> str:
+    """The text to send with the last chunk, after what was streamed.
 
-    That is commentary before a tool call, or everything when the server sent
-    no deltas. It follows the streamed text, whatever its place in ``output``.
+    That is everything when nothing was streamed. Otherwise it is the end of
+    the ``last`` message and every message that was not streamed, read from
+    the items reported ``done`` (from ``output`` when none were). A compatible
+    server can number its deltas differently from those. When the texts show
+    that it does, only the commentary that was ``held`` back is sent.
     """
-    texts, _ = _texts(output)
-    messages = [(n, item) for n, item in enumerate(output) if item.type == "message"]
-    every = {n: _text(item) for n, item in messages if item.content}
-    spoken = {n: t for n, t in every.items() if getattr(output[n], "phase", None) != "commentary"}
-    places = _places(every, spoken, streamed)
+    final_only = _drops_commentary(output)
+    everything = dict(enumerate(output))
+    if last is None:
+        return _MESSAGE_SEPARATOR.join(_texts(everything, final_only=final_only)[0].values())
+    items = done or everything
+    whole, _ = _texts(items, final_only=final_only)
+    whole |= _texts({n: items[n] for n in streamed if n in items}, final_only=False)[0]
+    unsent = {} if final_only else held
     rest = ""
-    if last is not None and every.get(places[last], "").startswith(streamed[last]):
-        rest = every[places[last]][len(streamed[last]) :]
-    for position, text in texts.items():
-        if position not in places.values():
-            rest += (_MESSAGE_SEPARATOR if streamed or rest else "") + text
-    return rest
-
-
-def _places(
-    every: dict[int, str], spoken: dict[int, str], streamed: dict[int, str]
-) -> dict[int, int]:
-    """Where each streamed message is in the final output.
-
-    That is its own index when every message there starts with what was
-    streamed. A compatible server can number its deltas differently; then the
-    messages are found by their text among the ``spoken`` ones (all but
-    commentary, which is not streamed), in the order they were streamed. One
-    that is not found keeps its index. Text alone cannot always tell messages
-    apart, so with such a server one can still, rarely, be repeated or left
-    out.
-    """
-    if all(every.get(n, "").startswith(sent) for n, sent in streamed.items()):
-        return {n: n for n in streamed}
-    places: dict[int, int] = {}
-    after = -1
-    for n, sent in streamed.items():
-        later = [p for p in spoken if p > after]
-        same = [p for p in later if spoken[p] == sent]
-        found = same or [p for p in later if spoken[p].startswith(sent)]
-        places[n] = found[0] if found else n
-        after = found[0] if found else after
-    return places
+    if all(whole.get(n, "").startswith(sent) for n, sent in (unsent | streamed).items()):
+        rest = whole[last][len(streamed[last]) :]
+        unsent = {n: text for n, text in whole.items() if n not in streamed}
+    return rest + "".join(_MESSAGE_SEPARATOR + unsent[n] for n in sorted(unsent))
 
 
 def _incomplete_reason(raw: Any) -> FinishReason:  # noqa: ANN401 - SDK shape is opaque

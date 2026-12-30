@@ -384,97 +384,119 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
     assert body.closed
 
 
+COMMENTARY = _message("OK, checking.", phase="commentary")
+FINAL = _message("OK", phase="final_answer")
+UNREADABLE = {**COMMENTARY, "content": [{"type": "output_text"}]}
+
+
 @pytest.mark.parametrize(
-    ("deltas", "output", "rest"),
+    ("deltas", "done", "output", "rest"),
     [
-        ([(0, "he")], [_message("hello")], "llo"),
-        ([(0, "hello")], [REASONING, _message("hello")], ""),
-        ([(0, "b")], [_message("a"), _message("b"), _function_call()], "\n\na"),
-        ([(0, "Hello")], [_message("hello")], ""),
+        ([(0, "he")], [(0, _message("hello"))], [_message("hello")], "llo"),
+        ([(0, "hello")], [], [REASONING, _message("hello")], ""),
+        ([(0, "hello")], [(1, _message("hello"))], [REASONING, _message("hello")], ""),
+        ([(0, "Hello")], [(0, _message("hello!"))], [_message("hello!")], ""),
         (
-            [(1, "OK")],
-            [_message("OK, checking.", phase="commentary"), _message("OK"), _function_call()],
-            "\n\nOK, checking.",
+            [(0, "OK, ch"), (0, "ecking."), (1, "OK")],
+            [],
+            [COMMENTARY, FINAL, _function_call()],
+            "+",
         ),
         (
-            [(1, "OK")],
-            [_message("OK, checking.", phase="commentary"), _message("OK!"), _function_call()],
-            "!\n\nOK, checking.",
+            [(3, "OK, ch"), (4, "O")],
+            [(3, COMMENTARY), (4, FINAL)],
+            [COMMENTARY, FINAL, _function_call()],
+            "K+",
         ),
+        ([(0, "OK, checking."), (1, "OK")], [(0, COMMENTARY), (1, FINAL)], [COMMENTARY, FINAL], ""),
+        ([(0, "OK, checking."), (1, "OK")], [], [COMMENTARY, FINAL], ""),
+        ([(1, "OK")], [(0, UNREADABLE), (1, FINAL)], [UNREADABLE, FINAL], ""),
+        ([(1, "OK")], [(0, COMMENTARY), (1, FINAL)], [COMMENTARY, FINAL, _function_call()], "+"),
+        ([(1, "a"), (2, "ab")], [], [_message("a"), _message("ab")], ""),
+        ([(0, "he")], [], [_message("hello")], "llo"),
+        ([(1, "b")], [], [_message("a"), _message("b"), _function_call()], "\n\na"),
         (
-            [(2, "OK")],
-            [_message("OK, checking.", phase="commentary"), _message("OK"), _function_call()],
-            "\n\nOK, checking.",
-        ),
-        ([(1, "a"), (2, "a")], [_message("a"), _message("a")], ""),
-        ([(1, "OK"), (2, "OK, done.")], [_message("OK"), _message("OK, done.")], ""),
-        ([(0, "a"), (1, "b")], [REASONING, _message("a"), REASONING, _message("bc")], "c"),
-        (
-            [(0, "a"), (1, "b"), (2, "a"), (3, "b")],
-            [_message("a"), *(_message(text, phase="final_answer") for text in "bab")],
+            [(0, "a"), (1, "b")],
+            [],
+            [_message("a"), {**FINAL, "content": _message("b")["content"]}],
             "",
         ),
-        ([(0, "a"), (1, "b")], [_message("a", phase="final_answer"), _message("bc")], "c"),
+        ([(0, "O"), (1, "a")], [], [FINAL, _message("ab")], "b"),
         (
-            [(1, "a"), (2, "b")],
-            [
-                _message("a", phase="commentary"),
-                _message("a", phase="final_answer"),
-                _message("b", phase="final_answer"),
-            ],
-            "",
+            [(0, "OK, checking."), (1, "OK")],
+            [(1, COMMENTARY), (2, FINAL)],
+            [COMMENTARY, FINAL, _function_call()],
+            "+",
         ),
         (
-            [(1, "a")],
-            [
-                {**_message("", phase="commentary"), "content": None},
-                _message("a", phase="final_answer"),
-            ],
-            "",
+            [(4, "x")],
+            [(4, _message("x")), (3, _message("c")), (2, _message("b"))],
+            [],
+            "\n\nb\n\nc",
         ),
-        (
-            [(0, "a"), (1, "a")],
-            [_message("a", phase="commentary"), _message("a"), _function_call()],
-            "",
-        ),
-        ([(5, "a")], [_message("ab"), _message("a")], "\n\nab"),
-        ([(5, "a"), (6, "z"), (7, "a")], [_message("a"), _message("a"), _message("y")], "\n\ny"),
-        ([(0, "Hello")], [_message("hello!")], ""),
-        ([(5, "a"), (4, "ab")], [_message("a"), _message("ab")], ""),
-        ([(4, "x"), (5, "a")], [_message("a"), _message("ab"), _message("x")], "\n\na\n\nab"),
+        ([(0, "a"), (0, "b")], [(0, _message("a")), (1, _message("b"))], [_message("a")], ""),
     ],
     ids=[
         "cut-short",
         "other-index",
-        "index-of-another",
+        "items-disagree",
         "other-words",
-        "same-start",
-        "same-start-cut-short",
-        "same-start-shifted",
-        "same-text-shifted",
+        "commentary",
+        "commentary-cut-short",
+        "commentary-dropped",
+        "commentary-dropped-without-items",
+        "commentary-unreadable",
+        "commentary-without-deltas",
         "shifted",
-        "messages-only",
+        "cut-short-without-items",
+        "one-without-deltas",
         "unmarked-beside-final",
         "unmarked-cut-short",
-        "commentary-is-not-streamed",
-        "commentary-without-content",
-        "commentary-streamed-anyway",
-        "exact-text-first",
-        "one-not-found",
-        "other-longer-words",
-        "falling-indexes",
-        "out-of-order",
+        "commentary-other-index",
+        "in-order",
+        "one-index-for-all",
     ],
 )
-async def test_the_last_chunk_adds_only_what_the_deltas_left_out(
-    httpx_mock: HTTPXMock, deltas: list[tuple[int, str]], output: list[Any], rest: str
+async def test_the_last_chunk_adds_only_what_was_not_streamed(
+    httpx_mock: HTTPXMock,
+    deltas: list[tuple[int, str]],
+    done: list[tuple[int, Any]],
+    output: list[Any],
+    rest: str,
 ) -> None:
-    kind = "response.output_text.delta"
-    events = [{"type": kind, "output_index": n, "delta": text} for n, text in deltas]
+    """``+`` stands for the commentary, which the server announces as such."""
+    prefix = "response.output_"
+    events: list[dict[str, Any]] = []
+    for n, text in deltas:
+        if text.startswith("OK, "):
+            events.append({"type": f"{prefix}item.added", "output_index": n, "item": COMMENTARY})
+        events.append({"type": f"{prefix}text.delta", "output_index": n, "delta": text})
+    events += [{"type": f"{prefix}item.done", "output_index": n, "item": i} for n, i in done]
     body = _sse(*events, {"type": "response.completed", "response": _response(*output)})
     httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
     _, last = await _call(_client(), _request(), stream=True)
-    assert last.message.content == rest
+    assert last.message.content == rest.replace("+", "\n\nOK, checking.")
+
+
+async def test_a_finished_item_needs_no_index(httpx_mock: HTTPXMock) -> None:
+    body = _sse(
+        {"type": "response.output_text.delta", "output_index": 0, "delta": "hello"},
+        {"type": "response.output_item.done", "item": _message("hello")},
+        {"type": "response.completed", "response": _response(_message("hello"))},
+    )
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
+    assert (await _call(_client(), _request(), stream=True))[0] == "hello"
+
+
+async def test_commentary_the_server_does_not_announce_is_sent_once(httpx_mock: HTTPXMock) -> None:
+    delta = {"type": "response.output_text.delta", "output_index": 0, "delta": "OK, checking."}
+    done = {
+        "type": "response.completed",
+        "response": _response(REASONING, COMMENTARY, _function_call()),
+    }
+    headers = {"content-type": "text/event-stream"}
+    httpx_mock.add_response(headers=headers, content=_sse(delta, done))
+    assert (await _call(_client(), _request(), stream=True))[0] == "OK, checking."
 
 
 async def test_a_stream_without_deltas_still_gives_the_text(httpx_mock: HTTPXMock) -> None:
@@ -626,8 +648,9 @@ async def test_only_the_last_call_can_be_cut(
     )
     _reply(httpx_mock, calls, stream=stream)
     if not arguments:
-        with pytest.raises(LLMError):
+        with pytest.raises(LLMError) as exc:
             await _call(_client(), _request(), stream=stream)
+        assert exc.value.context["type"] == "IncompleteToolCall"
         return
     _, response = await _call(_client(), _request(), stream=stream)
     assert [call.args for call in response.message.tool_calls or []] == [{}, {"x": 1}]
