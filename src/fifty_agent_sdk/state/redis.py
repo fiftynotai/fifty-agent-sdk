@@ -310,7 +310,7 @@ class RedisStateStore:
                         parser=JsonModeParser(),
                         prompts=PromptSections(persona="You are helpful."),
                         safety=SafetyConfig(),
-                        model="gpt-4o",
+                        model="gpt-6-luna",
                         output_format=JSON_MODE_OUTPUT_FORMAT,
                     ),
                     state=state,

@@ -80,7 +80,7 @@ async def main() -> None:
         registry=registry,
         prompts=PromptSections(persona="You are helpful."),
         safety=SafetyConfig(),
-        model="gpt-4o",
+        model="gpt-6-luna",
         tool_mode=ToolMode.JSON,
     )
 
@@ -118,7 +118,7 @@ how the model calls tools, set with one value: `AgentLoop(tool_mode=ToolMode.JSO
 | text parser | `JsonModeParser` | `ProseModeParser` | final-only: text without `tool_calls` is the answer |
 | output format | `JSON_MODE_OUTPUT_FORMAT` | `PROSE_MODE_OUTPUT_FORMAT` | none (plain-text final) |
 | tool-result role | `"assistant"` (`"user"` allowed) | same as JSON | always `"tool"`, paired by `tool_call_id` |
-| `stream=True` | allowed | allowed | rejected at construction |
+| `stream=True` | answer sent once parsed | answer sent once parsed | answer sent as the model writes it |
 
 `NATIVE` follows the openai-compatible function-calling protocol. a response with `tool_calls` is a tool turn, and any other text is the final answer, word for word. a text-shaped tool call (a json `{"action": "tool", ...}` envelope, a prose `Action:` block) is never run, so a `role="tool"` message always follows an assistant turn that carries its id. an empty response gets one retry with a native reminder; if that fails too, the run ends with a `ParserError` event and the error fallback answer. with an empty registry, `tools` is left out of the request.
 
@@ -192,18 +192,24 @@ without `skills` (or with an empty `SkillSet`), the loop sends the same request 
 
 ### llm
 
-the llm client. a protocol plus an openai-compatible adapter, so the loop talks to any chat-completions endpoint by changing one base_url. a `max_tokens` cap is sent as `max_completion_tokens` for gpt-5.x and o-series models, which reject `max_tokens`; `max_tokens_param=` overrides that choice per client.
+the llm client. a protocol plus two adapters:
+
+- `OpenAICompatibleClient` talks to any chat-completions endpoint by changing one base_url. a `max_tokens` cap is sent as `max_completion_tokens` for gpt-5 and later and o-series models, which reject `max_tokens`; `max_tokens_param=` overrides that choice per client.
+- `OpenAIResponsesClient` talks to openai's responses api. use it for openai's own models when they call tools: from gpt-5.4 on, chat completions takes tools only with `reasoning_effort="none"`, and some gpt-6 models take none at all. it asks openai to store nothing, and sends the model's encrypted reasoning back between the steps of a run, so set `tool_mode=ToolMode.NATIVE` and nothing else changes. that reasoning is never written to a state store.
+
+both take an optional `http_client`, which must be an `httpx2.AsyncClient`.
 
 since 1.11.0, `OpenAICompatibleClient` writes each surrogate code point (U+D800-U+DFFF), which utf-8 cannot encode, as its six-character `\udXXX` escape in an assistant message's content, a tool call's name and a tool reply's name when it sends a request. that text is the model's own (its answer echoed back, a tool name) or an assistant message you pass in. before, the request was not sent and the run ended with a raw `UnicodeEncodeError` and no `FinalEvent` (measured on openai 2.43.0 and 2.54.0). the loop's `tool_invoked` debug log line writes a tool name with the same escape: under structlog's default configuration it printed the name to stdout as it was (unless the name holds a space, tab, `=`, a quote or a line break, which it writes with `repr`), and on a strict utf-8 stdout (a file or a terminal) it raised there, before the request (measured with structlog 26.1.0). text without a surrogate code point is sent as before. apart from that log line, the client's escape is only in the request, and the model cannot tell it from the same six characters typed: events, `ChatResponse` and the messages the runner passes to its state store keep the model's text (`SqlStateStore` and `RedisStateStore` store such text with the same escape; see state). user and system messages are sent as they are, so a surrogate code point in one still raises `UnicodeEncodeError` before anything is sent.
 
-for reasoning models, `AgentLoop(reasoning_effort="medium")` sets `reasoning_effort` on every request the loop builds, including retries, re-asks, native and streamed turns. it is sent for any model name, with no filtering, so a provider that rejects it fails the run loudly on the first call. the string `"none"` is a level and is sent; `None`, the default, leaves it out. `AgentLoop(temperature=...)` works the same way: omit it and the loop keeps sending `0.0`, pass a number to send that, or pass `None` to leave `temperature` out of every request. `None` means leave it out, not use the default. the loop never couples the two, so if your model rejects `temperature` alongside `reasoning_effort` (openai documents this for gpt-5.1; the sdk has not verified it), set `temperature=None` yourself:
+for reasoning models, `AgentLoop(reasoning_effort="medium")` sets `reasoning_effort` on every request the loop builds, including retries, re-asks, native and streamed turns. it is sent for any model name, with no filtering, so a provider that rejects it fails the run loudly on the first call. the string `"none"` is a level and is sent; `None`, the default, leaves it out. `AgentLoop(temperature=...)` works the same way: omit it and the loop keeps sending `0.0` (left out for gpt-6 and later, and by `OpenAIResponsesClient` for every reasoning model, because they may reject it), pass a number to send that, or pass `None` to leave `temperature` out of every request. `None` means leave it out, not use the default. the loop never couples the two, so if your model rejects `temperature` alongside `reasoning_effort` (openai documents this for gpt-5.1; the sdk has not verified it), set `temperature=None` yourself:
 
 ```python
 loop = AgentLoop(
     ...,
-    model="gpt-5.1",
+    llm=OpenAIResponsesClient(api_key="sk-..."),
+    model="gpt-6.2-sol",
+    tool_mode=ToolMode.NATIVE,
     reasoning_effort="medium",
-    temperature=None,
 )
 ```
 
@@ -242,6 +248,10 @@ it is read-only, for correctness and not for style. `run()` appends the user mes
 ### streaming
 
 a typed event stream the caller consumes while the loop runs. each step in the run surfaces as an event instead of waiting for a final blob.
+
+with `AgentLoop(stream=True)` the answer also arrives as `TokenEvent`s. under `ToolMode.NATIVE` they are live, sent as the model writes them, and can include text the model writes before a tool call. under `JSON` and `PROSE` the model writes an envelope around its answer, so the tokens come once the answer is parsed, and never hold envelope text.
+
+`FinalEvent.finish_reason` says why the model stopped: `"stop"` is a complete answer, `"length"` one cut off by the token cap, `"content_filter"` one that was filtered. token usage reaches the `on_llm_call` hook on streamed turns too; pass `OpenAICompatibleClient(stream_usage=False)` for a server that rejects `stream_options`.
 
 ### safety
 

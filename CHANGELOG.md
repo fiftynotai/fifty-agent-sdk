@@ -4,6 +4,73 @@ All notable changes to `fifty-agent-sdk` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Breaking
+- The SDK now needs `mcp>=2.4.0,<3.0.0` and `openai>=3.0.0,<4.0.0`, which both send their
+  requests through `httpx2`. An injected client must be an `httpx2.AsyncClient`:
+  `OpenAICompatibleClient(http_client=...)`, `MCPClient(client=...)`. `MCPClient` raises
+  `TypeError` for an `httpx` client. `httpx2` is a dependency in place of `httpx`, and it
+  checks TLS certificates against the operating system's trust store, not `certifi`'s.
+  (MG-001, MG-002)
+- Error details that name a transport exception (`context["wrapped"]`, `__cause__`) now name
+  the `httpx2` or `mcp` 2.x class. The names are the same except `McpError`, now
+  `mcp.MCPError`. (MG-001, MG-002)
+- `MCPClient.invoke` no longer checks structured output against the tool's output schema.
+  That check took an extra `tools/list` on every call. (MG-001)
+- `TokenEvent`s carry only the answer. Under `ToolMode.JSON` and `ToolMode.PROSE` they used
+  to repeat the model's raw output, envelope included; now they join to
+  `FinalEvent.text`. (FR-006)
+- `OpenAICompatibleClient.stream` sends `stream_options: {"include_usage": true}`. Pass
+  `stream_usage=False` for a server that rejects it. (FR-006)
+
+### Added
+- `OpenAIResponsesClient`, an `LLMClient` for OpenAI's Responses API. OpenAI's models from
+  GPT-5.4 on call tools through Chat Completions only with `reasoning_effort="none"`, and
+  some not at all; this client has no such limit. Requests are sent with `store: false`, and
+  encrypted reasoning is sent back between the steps of a run
+  (`ChatMessage.provider_items`, never written to a state store).
+  `replay_reasoning=` overrides when that is asked for. (FR-005)
+- `ToolMode.NATIVE` works with `stream=True`: the answer's `TokenEvent`s arrive while the
+  model writes. They are held back while `require_tool_before_final` could still reject the
+  answer. `OpenAICompatibleClient.stream` assembles tool calls from their fragments and puts
+  them, with the usage, on the last chunk. (FR-006)
+- Token usage of a streamed turn reaches `on_llm_call`. It was always zero. (FR-006)
+- `FinalEvent.finish_reason`, and the warning `final_answer_incomplete` when an answer was
+  cut off, filtered, or its stream ended without a reason. A streamed turn used to report
+  `"stop"` whatever happened. (BR-034)
+
+### Changed
+- An MCP tool call costs fewer requests: the client remembers how a server negotiated until a
+  call fails. Measured with `mcp` 2.4.1: 1 request on a server speaking protocol 2026-07-28
+  and 5 on an older stateful one; 6 before. (MG-001)
+- `max_tokens` is sent as `max_completion_tokens` for every GPT model from GPT-5 to GPT-19,
+  not only GPT-5. The default temperature of `0.0` is left out for GPT-6 and later, which may
+  not take one; a temperature you set is always sent. (BR-036)
+- A stream that ends without a finish reason and without an error, or in the middle of a
+  tool call, no longer passes for a complete one. (BR-034, FR-006)
+
+### Fixed
+- `ProseModeParser` took time cubic in a run of blank text after `Thought:` (about 4 s for
+  1,000 spaces) and stalled the event loop. It is linear now. (BR-029)
+- `JsonModeParser` rejected a fenced or text-prefixed envelope whose answer held a code
+  fence. (BR-033)
+- MCP discovery read only the first page of `tools/list`. It reads every page, and raises
+  `MCPError` for a server that repeats a cursor or sends more than 1,000 pages. (BR-030)
+- MCP tool schemas using `#/definitions/...` references reached the provider with the
+  reference unresolved. They are inlined like `#/$defs/...`. (BR-030)
+- All three state stores: after truncating a branch, a fork of it could lose its own
+  messages or show messages added to the parent later. Truncating now lowers the fork's
+  `forked_from_sequence` to what it still inherits. No schema change. (BR-031)
+- `RedisStateStore`: an append is never stored twice when the connection drops while it is
+  being applied (the call raises `StateStoreError` instead); concurrent writers on one
+  session through one store queue instead of failing; a fork made during `delete` leaves no
+  key behind; and a read sees one consistent set of branches. (BR-032)
+- `SqlStateStore` and `SqlAuditSink`: a refused connection raises `StateStoreError`, not the
+  driver's own error. On SQLite, `BranchInfo.created_at` is timezone-aware UTC, forks list in
+  creation order, and audit timestamps with another offset are stored as the same instant.
+  (BR-035)
+
 ## [1.12.0] - 2026-10-16
 
 ### Added

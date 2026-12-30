@@ -251,7 +251,7 @@ class AgentRunner:
         loop = AgentLoop(
             llm=llm, registry=registry, parser=JsonModeParser(),
             prompts=PromptSections(persona="You are helpful."),
-            safety=SafetyConfig(), model="gpt-4o",
+            safety=SafetyConfig(), model="gpt-6-luna",
             output_format=JSON_MODE_OUTPUT_FORMAT,
         )
         runner = AgentRunner(
