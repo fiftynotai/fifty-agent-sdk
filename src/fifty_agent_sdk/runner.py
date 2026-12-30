@@ -683,6 +683,7 @@ class AgentRunner:
         # exception) and is reported via `on_error`; for that path
         # `run_error` stays `None`. See the BR-012 plan's Q5.
         run_error: BaseException | None = None
+        events: AsyncIterator[AgentEvent] | None = None
 
         try:
             # ── PHASE 2: PERSIST KICKOFF (FIRST TURN ONLY) ────────────
@@ -788,7 +789,8 @@ class AgentRunner:
             tool_started_at: dict[str, float] = {}
             last_error: ErrorEvent | None = None
 
-            async for event in self._loop.run(loop_messages, session_id=session_id):
+            events = self._loop.run(loop_messages, session_id=session_id)
+            async for event in events:
                 event_count += 1
                 if isinstance(event, ErrorEvent):
                     saw_error = True
@@ -1015,6 +1017,11 @@ class AgentRunner:
             # `on_run_end` cannot mask an in-flight `StateStoreError`.
             run_duration_ms = (time.perf_counter() - run_start) * 1000
             await self._invoke_hook("on_run_end", session_id, run_duration_ms, run_error)
+            # A consumer that stops early leaves the loop suspended, with its
+            # provider stream open until it is closed here (FR-006).
+            close = getattr(events, "aclose", None)
+            if close is not None:
+                await close()
 
 
 __all__ = ["AgentRunner"]

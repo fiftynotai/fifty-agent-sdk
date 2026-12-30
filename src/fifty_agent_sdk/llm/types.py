@@ -165,9 +165,10 @@ class ChatRequest(BaseModel):
             family) that reject a non-default temperature. The default is
             ``0.0`` (NOT ``None``) so existing callers' wire behavior is
             unchanged: the key is sent unless explicitly set to ``None``.
-            One exception (BR-036): the shipped clients leave the key out for
-            GPT-6 and later models when the caller did not set it, because
-            those models take no custom temperature.
+            One exception (BR-036): when the caller did not set it,
+            ``OpenAICompatibleClient`` leaves the key out for GPT-6 and later
+            models, and ``OpenAIResponsesClient`` for every OpenAI reasoning
+            model, because they may reject it.
         max_tokens: Optional cap on completion tokens. Must be ``>= 1`` if set.
             :class:`~fifty_agent_sdk.llm.openai_compat.OpenAICompatibleClient`
             sends it as ``max_completion_tokens`` for models that reject

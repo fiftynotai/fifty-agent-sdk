@@ -8,9 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 - The SDK now needs `mcp>=2.4.0,<3.0.0` and `openai>=3.0.0,<4.0.0`, which both send their
-  requests through `httpx2`. An injected client must be an `httpx2.AsyncClient`:
-  `OpenAICompatibleClient(http_client=...)`, `MCPClient(client=...)`. `MCPClient` raises
-  `TypeError` for an `httpx` client. `httpx2` is a dependency in place of `httpx`, and it
+  requests through `httpx2`. Pass an `httpx2.AsyncClient` as
+  `OpenAICompatibleClient(http_client=...)` or `MCPClient(client=...)`. `MCPClient` raises
+  `TypeError` for an `httpx` client; `OpenAICompatibleClient` still runs with one while
+  `openai` accepts it, but it is not in the type. `httpx2` is a dependency in place of `httpx`, and it
   checks TLS certificates against the operating system's trust store, not `certifi`'s.
   (MG-001, MG-002)
 - Error details that name a transport exception (`context["wrapped"]`, `__cause__`) now name
@@ -18,8 +19,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `mcp.MCPError`. (MG-001, MG-002)
 - `MCPClient.invoke` no longer checks structured output against the tool's output schema.
   That check took an extra `tools/list` on every call. (MG-001)
-- `TokenEvent`s carry only the answer. Under `ToolMode.JSON` and `ToolMode.PROSE` they used
-  to repeat the model's raw output, envelope included; now they join to
+- `TokenEvent`s carry only the answer. Under `ToolMode.JSON`, `ToolMode.PROSE` and with
+  `tool_mode` omitted they used to repeat the model's raw output, envelope included; now they join to
   `FinalEvent.text`. (FR-006)
 - `OpenAICompatibleClient.stream` sends `stream_options: {"include_usage": true}`. Pass
   `stream_usage=False` for a server that rejects it. (FR-006)
@@ -41,6 +42,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `"stop"` whatever happened. (BR-034)
 
 ### Changed
+- `LLMClient.stream` contract: when the model calls tools, the final chunk carries the
+  complete `message.tool_calls`, and the loop calls `aclose()` on the iterator once it has
+  that chunk or its consumer stops. (FR-006)
 - An MCP tool call costs fewer requests: the client remembers how a server negotiated until a
   call fails. Measured with `mcp` 2.4.1: 1 request on a server speaking protocol 2026-07-28
   and 5 on an older stateful one; 6 before. (MG-001)

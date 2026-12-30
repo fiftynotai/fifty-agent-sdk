@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from fifty_agent_sdk._model_json import dumps_for_model, escape_surrogates
 from fifty_agent_sdk.errors import LLMError
 from fifty_agent_sdk.llm.openai_compat import (
+    _ERROR_ENVELOPE_PREFIX,
     _EVENT_STREAM_MEDIA_TYPE,
     _MAX_COMPLETION_TOKENS_MODEL_RE,
     _MAX_CONTENT_TYPE_LENGTH,
@@ -149,6 +150,14 @@ class OpenAIResponsesClient(_OpenAIClient):
             raise _provider_body_error(
                 raw, model=model, type_="NonJsonProviderBody", prefix=_NON_JSON_BODY_PREFIX
             )
+        if getattr(raw, "error", None) and not getattr(raw, "status", None):
+            # An error envelope, not a response OpenAI reports as failed.
+            raise _provider_body_error(
+                raw_response.content.decode("utf-8", "replace"),
+                model=model,
+                type_="ErrorEnvelopeProviderBody",
+                prefix=_ERROR_ENVELOPE_PREFIX,
+            )
         return self._map_response(raw, model=model)
 
     async def stream(self, request: ChatRequest) -> AsyncIterator[ChatResponse]:
@@ -156,7 +165,8 @@ class OpenAIResponsesClient(_OpenAIClient):
 
         The last chunk carries the finish reason, the usage and the complete
         ``message.tool_calls``. Text the model marks as commentary is not
-        streamed; if the turn ends in tool calls it comes with the last chunk.
+        streamed; if the turn ends in tool calls it comes with the last chunk,
+        after any text that was.
 
         Args:
             request: The chat request.
@@ -175,7 +185,7 @@ class OpenAIResponsesClient(_OpenAIClient):
         except APIError as e:
             raise _api_error(e, model=model) from e
 
-        sent = ""
+        streamed: dict[int, str] = {}
         speaking: int | None = None
         commentary: set[int] = set()
         items: list[Any] = []
@@ -194,14 +204,15 @@ class OpenAIResponsesClient(_OpenAIClient):
                     if speaking not in (None, event.output_index):
                         text = _MESSAGE_SEPARATOR + text
                     speaking = event.output_index
-                    sent += text
+                    streamed[event.output_index] = (
+                        streamed.get(event.output_index, "") + event.delta
+                    )
                     yield _chunk(text)
                 elif kind in ("response.completed", "response.incomplete", "response.failed"):
-                    final = self._map_response(event.response, model=model, items=items)
-                    # Whatever was not streamed: commentary before a tool
-                    # call, or everything when the server sent no deltas.
-                    content = final.message.content
-                    rest = content.removeprefix(sent) if content.startswith(sent) else ""
+                    final = self._map_response(
+                        event.response, model=model, items=items, phase="stream"
+                    )
+                    rest = _unstreamed(event.response.output or items, streamed, speaking)
                     yield final.model_copy(
                         update={"message": final.message.model_copy(update={"content": rest})}
                     )
@@ -268,11 +279,12 @@ class OpenAIResponsesClient(_OpenAIClient):
         *,
         model: str,
         items: Iterable[Any] = (),
+        phase: str | None = None,
     ) -> ChatResponse:
         """Map a finished response; ``items`` stand in when it lists no output."""
         status = getattr(raw, "status", None)
         if getattr(raw, "error", None) or status in ("failed", "cancelled"):
-            raise _failed(getattr(raw, "error", None), model=model)
+            raise _failed(getattr(raw, "error", None), model=model, phase=phase)
         try:
             # No output at all is malformed (`list(None)`); an empty one is not.
             output = list(raw.output or items or raw.output)
@@ -293,7 +305,7 @@ class OpenAIResponsesClient(_OpenAIClient):
         return ChatResponse(
             message=ChatMessage(
                 role="assistant",
-                content=_MESSAGE_SEPARATOR.join(texts),
+                content=_MESSAGE_SEPARATOR.join(texts.values()),
                 tool_calls=calls,
                 provider_items=replayed,
             ),
@@ -360,7 +372,9 @@ def _input_items(messages: list[ChatMessage]) -> list[dict[str, Any]]:
         calls = msg.tool_calls or []
         ids = [call.id or msg.tool_call_id or "" for call in calls]
         sent = [i["call_id"] for i in msg.provider_items or () if i["type"] == "function_call"]
-        if msg.provider_items and len(sent) == len(calls):
+        # Reasoning with nothing after it is refused, so it is not sent back.
+        replayable = any(i["type"] != "reasoning" for i in msg.provider_items or ())
+        if msg.provider_items and replayable and len(sent) == len(calls):
             items.extend(_escaped(msg.provider_items))
             provider_ids.update(zip(ids, sent, strict=True))
             continue
@@ -412,19 +426,19 @@ def _text_format(response_format: dict[str, Any]) -> dict[str, Any]:
 # ----------------------------------------------------------------------
 
 
-def _texts(output: list[Any]) -> tuple[list[str], bool]:
-    """The text of each output message, and whether the model refused.
+def _texts(output: list[Any]) -> tuple[dict[int, str], bool]:
+    """The text of each output message by position, and whether the model refused.
 
     When the model marks a final answer and calls no tool, its commentary is
     left out.
     """
-    messages = [item for item in output if item.type == "message"]
-    final = [m for m in messages if getattr(m, "phase", None) == "final_answer"]
+    messages = [(n, item) for n, item in enumerate(output) if item.type == "message"]
+    final = [(n, m) for n, m in messages if getattr(m, "phase", None) == "final_answer"]
     if final and not any(item.type == "function_call" for item in output):
         messages = final
     refused = False
-    texts = []
-    for message in messages:
+    texts: dict[int, str] = {}
+    for position, message in messages:
         text = ""
         for part in message.content:
             if part.type == "refusal":
@@ -433,8 +447,28 @@ def _texts(output: list[Any]) -> tuple[list[str], bool]:
             elif part.type == "output_text":
                 text += part.text
         if text:
-            texts.append(text)
+            texts[position] = text
     return texts, refused
+
+
+def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -> str:
+    """The text the deltas did not bring, to send with the last chunk.
+
+    That is commentary before a tool call, or everything when the server sent
+    no deltas. It follows the streamed text, whatever its place in ``output``.
+    """
+    texts, _ = _texts(output)
+    rest = ""
+    if last in texts:
+        rest = (
+            texts[last].removeprefix(streamed[last])
+            if texts[last].startswith(streamed[last])
+            else ""
+        )
+    for position, text in texts.items():
+        if position not in streamed:
+            rest += (_MESSAGE_SEPARATOR if streamed or rest else "") + text
+    return rest
 
 
 def _incomplete_reason(raw: Any) -> FinishReason:  # noqa: ANN401 - SDK shape is opaque

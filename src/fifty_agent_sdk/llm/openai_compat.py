@@ -612,6 +612,8 @@ class _StreamedToolCalls:
     def _find(self, index: int | None, call_id: str | None, name: str) -> _StreamedToolCall:
         if index is None:
             call = self.calls[-1] if self.calls else None
+            if call is not None and name and call_id is None and _is_json(call.arguments):
+                call = None  # The last call is complete, so this name starts another.
         else:
             call = self._by_index.get(index)
         if call is None or (name and call_id is not None and call.id not in (None, call_id)):
@@ -621,6 +623,14 @@ class _StreamedToolCalls:
             self._by_index[index] = call
         call.id = call.id or call_id
         return call
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 async def _close_stream(stream: object) -> None:
@@ -1249,13 +1259,7 @@ class OpenAICompatibleClient(_OpenAIClient):
             body["tools"] = request.tools
             body["tool_choice"] = request.tool_choice or "auto"
         if request.reasoning_effort is not None:
-            # FR-002 D5: `extra_body`, NOT the typed `reasoning_effort=` kwarg
-            # of `chat.completions.create`. The declared floor `openai>=1.30.0`
-            # predates that kwarg, and generated `create()` methods take no
-            # **kwargs, so on an older in-range `openai` the typed kwarg raises
-            # a TypeError that the APIError arms in complete()/stream() never
-            # wrap into LLMError. `extra_body` exists across the whole declared
-            # range and merges at the top level of the JSON body.
+            # FR-002 D5: `extra_body` merges at the top level of the JSON body.
             # FR-002 D3: no model-name gate (unlike BR-018's max_tokens key).
             # That rule TRANSLATES a portable field; a gate here would only
             # FILTER out an explicit consumer instruction on a guess from the

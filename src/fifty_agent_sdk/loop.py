@@ -41,7 +41,8 @@ Interventions (FR-003)
     in the working list for the rest of the run and are never persisted.
     With ``interventions`` omitted the loop sends the same request bodies
     (same keys, values and JSON types) and emits the same event stream as
-    1.9.0 (timestamps and minted ids aside); see
+    1.9.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
+    ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0); see
     :mod:`fifty_agent_sdk.interventions` for the contract.
 
 Skills (FR-004)
@@ -66,7 +67,8 @@ Skills (FR-004)
     Runner never persists either. With ``skills`` omitted, or an empty
     ``SkillSet``, the loop sends the same request bodies (same keys, values
     and JSON types), the same system prompt and the same event stream as
-    1.11.0 (timestamps and minted ids aside). That statement compares with
+    1.11.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
+    ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0). That statement compares with
     1.11.0, which already has every change the seven scope paragraphs below
     describe (BR-020 to BR-028, changes since 1.10.1), so those scopes do not
     apply to it; they scope the statements that compare with 1.7.0, 1.8.0
@@ -880,7 +882,8 @@ class AgentLoop:
             default) no hook is called and no extra argument copy or per-call
             carrier is made, and the loop sends the same request bodies (same
             keys, values and JSON types) and emits the same event stream as
-            1.9.0 (timestamps and minted ids aside).
+            1.9.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
+            ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0).
         tool_mode: FR-001. A :class:`fifty_agent_sdk.tool_mode.ToolMode` (or
             its string value) that configures the parser, output format,
             tool-result role, tool declaration and parser-retry reminder
@@ -934,7 +937,8 @@ class AgentLoop:
             as ``None``. With ``None`` (the default) the loop sends the same
             request bodies (same keys, values and JSON types), the same
             system prompt and the same event stream as 1.11.0 (timestamps
-            and minted ids aside). The module docstring's BR-020 to BR-028
+            and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
+            ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0). The module docstring's BR-020 to BR-028
             scope paragraphs do not apply to this statement: they describe
             changes since 1.10.1, which 1.11.0 already has (see "Skills
             (FR-004)").

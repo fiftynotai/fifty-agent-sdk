@@ -118,6 +118,13 @@ async def test_split_calls_and_late_usage_land_on_the_last_chunk(httpx_mock: HTT
         ),
         pytest.param(
             [
+                _call(name="add", arguments='{"x":1}'),
+                _call(name="add", arguments='{"x":2}'),
+            ],
+            id="no-index-no-id",
+        ),
+        pytest.param(
+            [
                 _call(index=0, id="a", name="add", arguments='{"x":'),
                 _call(index=0, id="other", arguments="1}"),
                 _call(index=1, id="b", name="add", arguments='{"x":2}'),

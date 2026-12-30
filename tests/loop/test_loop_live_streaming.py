@@ -12,9 +12,11 @@ from fifty_agent_sdk import (
     ActionEvent,
     AgentEvent,
     AgentLoop,
+    AgentRunner,
     ErrorEvent,
     FinalEvent,
     Hooks,
+    MemoryStateStore,
     Registry,
     SafetyConfig,
     ThoughtEvent,
@@ -147,6 +149,19 @@ async def test_stopping_the_run_closes_the_stream() -> None:
 
     script = _Script(body)
     run = _loop(script).run(USER)
+    async for _ in run:
+        break
+    await run.aclose()  # type: ignore[attr-defined]
+    assert script.closed
+
+
+async def test_stopping_a_runner_closes_the_stream() -> None:
+    async def body() -> AsyncIterator[ChatResponse]:
+        for chunk in make_stream_chunks(["a", "b", "c"]):
+            yield chunk
+
+    script = _Script(body)
+    run = AgentRunner(loop=_loop(script), state=MemoryStateStore()).run("s", "hi")
     async for _ in run:
         break
     await run.aclose()  # type: ignore[attr-defined]

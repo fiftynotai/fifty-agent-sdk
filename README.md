@@ -188,7 +188,7 @@ registry.register(skills.load_tool())
 prompts = PromptSections(persona="...", skills=skills.render_catalog())
 ```
 
-without `skills` (or with an empty `SkillSet`), the loop sends the same request bodies (same keys, values and JSON types), the same system prompt and the same event stream as 1.11.0 (timestamps and minted ids aside).
+without `skills` (or with an empty `SkillSet`), the loop sends the same request bodies (same keys, values and JSON types), the same system prompt and the same event stream as 1.11.0 (timestamps and minted ids aside, and apart from `FinalEvent.finish_reason` and, with `stream=True`, the `TokenEvent`s, both changed in 2.0.0).
 
 ### llm
 
@@ -197,7 +197,7 @@ the llm client. a protocol plus two adapters:
 - `OpenAICompatibleClient` talks to any chat-completions endpoint by changing one base_url. a `max_tokens` cap is sent as `max_completion_tokens` for gpt-5 and later and o-series models, which reject `max_tokens`; `max_tokens_param=` overrides that choice per client.
 - `OpenAIResponsesClient` talks to openai's responses api. use it for openai's own models when they call tools: from gpt-5.4 on, chat completions takes tools only with `reasoning_effort="none"`, and some gpt-6 models take none at all. it asks openai to store nothing, and sends the model's encrypted reasoning back between the steps of a run, so set `tool_mode=ToolMode.NATIVE` and nothing else changes. that reasoning is never written to a state store.
 
-both take an optional `http_client`, which must be an `httpx2.AsyncClient`.
+both take an optional `http_client`, typed as `httpx2.AsyncClient`.
 
 since 1.11.0, `OpenAICompatibleClient` writes each surrogate code point (U+D800-U+DFFF), which utf-8 cannot encode, as its six-character `\udXXX` escape in an assistant message's content, a tool call's name and a tool reply's name when it sends a request. that text is the model's own (its answer echoed back, a tool name) or an assistant message you pass in. before, the request was not sent and the run ended with a raw `UnicodeEncodeError` and no `FinalEvent` (measured on openai 2.43.0 and 2.54.0). the loop's `tool_invoked` debug log line writes a tool name with the same escape: under structlog's default configuration it printed the name to stdout as it was (unless the name holds a space, tab, `=`, a quote or a line break, which it writes with `repr`), and on a strict utf-8 stdout (a file or a terminal) it raised there, before the request (measured with structlog 26.1.0). text without a surrogate code point is sent as before. apart from that log line, the client's escape is only in the request, and the model cannot tell it from the same six characters typed: events, `ChatResponse` and the messages the runner passes to its state store keep the model's text (`SqlStateStore` and `RedisStateStore` store such text with the same escape; see state). user and system messages are sent as they are, so a surrogate code point in one still raises `UnicodeEncodeError` before anything is sent.
 

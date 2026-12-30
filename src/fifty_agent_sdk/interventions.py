@@ -17,7 +17,8 @@ Wiring
     both hooks. ``session_id`` is ``None`` when the loop runs without a
     Runner. With ``interventions=None`` (the default) the loop sends the same
     request bodies (same keys, values and JSON types) and emits the same event
-    stream as 1.9.0 (timestamps and minted ids aside), for the runs
+    stream as 1.9.0 (timestamps and minted ids aside, and apart from ``FinalEvent.finish_reason`` and, with
+    ``stream=True``, the ``TokenEvent``s, both changed in 2.0.0), for the runs
     :mod:`fifty_agent_sdk.loop` scopes that claim to ("Non-ASCII text
     (BR-020)", "Error-path final text (BR-021)", "Tool-argument nesting
     (BR-019)", "Tool-result text (BR-022)", "Model-written text in

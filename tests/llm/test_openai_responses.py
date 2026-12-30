@@ -236,6 +236,13 @@ def test_history_without_provider_items_is_rebuilt() -> None:
     ]
 
 
+def test_reasoning_with_nothing_after_it_is_not_sent_back() -> None:
+    blank = ChatMessage(role="assistant", content="", provider_items=[REASONING])
+    assert _client()._build_body(_request(blank, USER), model=MODEL)["input"] == [
+        {"role": "user", "content": "hi"}
+    ]
+
+
 # --- response ------------------------------------------------------------------
 
 
@@ -313,6 +320,14 @@ async def test_tool_calls_and_the_commentary_before_them(
     ]
 
 
+@both
+async def test_commentary_beside_streamed_text_is_kept(httpx_mock: HTTPXMock, stream: bool) -> None:
+    output = [_message("musing", phase="commentary"), _message("answering"), _function_call()]
+    _reply(httpx_mock, _response(*output), stream=stream)
+    text, _ = await _call(_client(), _request(), stream=stream)
+    assert text == ("answering\n\nmusing" if stream else "musing\n\nanswering")
+
+
 async def test_a_stream_without_deltas_still_gives_the_text(httpx_mock: HTTPXMock) -> None:
     _reply(httpx_mock, _response(_message("hello")), stream=True, deltas=False)
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
@@ -367,6 +382,7 @@ async def test_a_failed_response_raises(
         await _call(_client(), _request(), stream=stream)
     assert exc.value.context["type"] == type_
     assert exc.value.context["code"] == code
+    assert exc.value.context.get("phase") == ("stream" if stream else None)
 
 
 @both
@@ -408,6 +424,13 @@ async def test_bad_tool_arguments(httpx_mock: HTTPXMock, stream: bool, arguments
         (False, "application/json", b"not json", "NonJsonProviderBody"),
         (False, "application/json", b'{"a": "\xff"}', "UndecodableProviderBody"),
         (False, "application/json", b"{}", "MalformedResponse"),
+        (False, "application/json", b'{"error": {"message": "no"}}', "ErrorEnvelopeProviderBody"),
+        (
+            False,
+            "application/json",
+            b'{"error": "context_length_exceeded"}',
+            "ContextLengthExceeded",
+        ),
         (True, "text/plain", b"upstream busy", "NonStreamProviderBody"),
         (True, "text/event-stream", b"data: nope\n\n", "NonJsonProviderBody"),
         (True, "text/event-stream", b"", "IncompleteStream"),
