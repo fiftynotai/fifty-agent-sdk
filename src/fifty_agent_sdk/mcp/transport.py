@@ -95,8 +95,8 @@ class Exchange:
 
     Attributes:
         era: What earlier calls learned about the server.
-        failed_status: HTTP status of the last MCP message, when it was 400 or
-            higher. ``mcp`` 2.x turns such a response into a protocol error
+        failed_status: HTTP status that answered the last MCP message, when it
+            was 400 or higher; ``None`` while no answer has come. ``mcp`` 2.x turns such a response into a protocol error
             that does not carry the status.
     """
 
@@ -105,6 +105,17 @@ class Exchange:
 
 
 _exchange: ContextVar[Exchange | None] = ContextVar("fifty_agent_sdk_mcp_exchange", default=None)
+
+
+async def _clear_status(request: httpx2.Request) -> None:
+    """``httpx2`` request hook: a new message has no status yet.
+
+    Without it, one that is never answered would report the status of the
+    message before it, such as the 400 an older server gives the probe.
+    """
+    exchange = _exchange.get()
+    if exchange is not None and request.method == "POST":
+        exchange.failed_status = None
 
 
 async def _record_status(response: httpx2.Response) -> None:
@@ -206,7 +217,10 @@ class StreamableHttpTransport:
                 http.headers[key] = value
         hooks = http.event_hooks
         if _record_status not in hooks["response"]:
-            http.event_hooks = {**hooks, "response": [*hooks["response"], _record_status]}
+            http.event_hooks = {
+                "request": [*hooks["request"], _clear_status],
+                "response": [*hooks["response"], _record_status],
+            }
 
         era = self._exchange.era
         mode = (era.version or "legacy") if era.known else "auto"

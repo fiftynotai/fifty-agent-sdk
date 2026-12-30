@@ -6,6 +6,7 @@ a hand-written handler, because ``mcp`` 2.x has no handshake-only server.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -172,6 +173,21 @@ async def test_the_probe_status_is_not_blamed_for_a_later_error() -> None:
     )
     with pytest.raises(MCPError) as exc:
         await server.client().invoke("t", {})
+    assert "status_code" not in exc.value.context
+
+
+async def test_the_probe_status_is_not_blamed_for_a_timeout() -> None:
+    server = _OldServer()
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        if _method(request) == "initialize":
+            await asyncio.sleep(60)
+        return server.handle(request)
+
+    http = httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    config = MCPClientConfig(base_url=URL, read_timeout_seconds=0.2)
+    with pytest.raises(MCPError) as exc:
+        await MCPClient(config, client=http).invoke("t", {})
     assert "status_code" not in exc.value.context
 
 
