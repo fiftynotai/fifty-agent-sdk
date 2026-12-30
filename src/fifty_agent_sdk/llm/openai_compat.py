@@ -351,16 +351,41 @@ _ERROR_ENVELOPE_PREFIX: str = "Provider returned an error object instead of a co
 _MaxTokensParam = Literal["max_tokens", "max_completion_tokens"]
 """Request-body key that carries :attr:`ChatRequest.max_tokens` on the wire."""
 
-# OpenAI's reasoning-model families (o1 / o3 / o4 and gpt-5.x) reject
+# OpenAI's reasoning-model families (o1 / o3 / o4 and gpt-5 onward) reject
 # ``max_tokens`` with HTTP 400 ("Unsupported parameter ... Use
 # 'max_completion_tokens' instead"), including when served through
 # OpenAI-compatible gateways. Matches the bare family name or a family name
 # followed by a non-alphanumeric suffix (``gpt-5.1``, ``o3-mini``), optionally
 # behind a routing/fine-tune prefix (``openai/gpt-5``, ``ft:o4-mini:...``).
+# BR-036: later families count too, up to gpt-19: a wider rule would match
+# Azure's ``gpt-35-turbo``.
 _MAX_COMPLETION_TOKENS_MODEL_RE = re.compile(
-    r"^(?:.*[/:])?(?:gpt-5|o[134])(?![0-9a-z])",
+    r"^(?:.*[/:])?(?:gpt-(?:[5-9]|1[0-9])|o[134])(?![0-9a-z])",
     re.IGNORECASE,
 )
+
+# BR-036: OpenAI documents that GPT-6 Astra takes no custom temperature. The
+# rule covers the whole family and later ones, because the only effect is to
+# leave out a value the caller never chose.
+_NO_DEFAULT_TEMPERATURE_MODEL_RE = re.compile(
+    r"^(?:.*[/:])?gpt-(?:[6-9]|1[0-9])(?![0-9a-z])",
+    re.IGNORECASE,
+)
+
+
+def _wire_temperature(request: ChatRequest, model: str) -> float | None:
+    """The ``temperature`` to send, or ``None`` to leave the key out (BR-036).
+
+    A value the caller set is always sent. The ``0.0`` that
+    :attr:`ChatRequest.temperature` defaults to is left out for GPT-6 and
+    later models. ``model_fields_set`` tells the two apart; it survives
+    ``model_copy``.
+    """
+    if "temperature" not in request.model_fields_set and _NO_DEFAULT_TEMPERATURE_MODEL_RE.match(
+        model
+    ):
+        return None
+    return request.temperature
 
 
 def _is_context_length_exceeded(text: str, code: object = None) -> bool:
@@ -498,8 +523,8 @@ class OpenAICompatibleClient:
         max_tokens_param: Which request-body key carries
             :attr:`ChatRequest.max_tokens`. ``None`` (the default) picks per
             request from the model name: ``"max_completion_tokens"`` for
-            OpenAI reasoning-model families (``o1`` / ``o3`` / ``o4`` /
-            ``gpt-5*``, which reject ``max_tokens``), ``"max_tokens"`` for
+            OpenAI reasoning-model families (``o1`` / ``o3`` / ``o4`` and
+            ``gpt-5`` onward, which reject ``max_tokens``), ``"max_tokens"`` for
             everything else. Set it explicitly when the model name does not
             reveal the family — e.g. an Azure deployment name — or to force
             ``"max_tokens"`` for a server that does not understand
@@ -985,8 +1010,8 @@ class OpenAICompatibleClient:
 
         ``temperature`` is omitted entirely when :attr:`ChatRequest.temperature`
         is ``None`` (the opt-out for providers that reject a non-default
-        temperature); at the ``0.0`` default it is sent, preserving the
-        pre-existing wire shape for every caller that does not opt out.
+        temperature); at the ``0.0`` default it is sent, except for GPT-6 and
+        later models (BR-036; :func:`_wire_temperature`).
 
         :attr:`ChatRequest.max_tokens` is sent under the key chosen by
         :meth:`_max_tokens_key` — ``max_tokens`` unless the client option or
@@ -1004,8 +1029,9 @@ class OpenAICompatibleClient:
             "messages": [self._serialize_message(m) for m in request.messages],
             "stream": stream,
         }
-        if request.temperature is not None:
-            body["temperature"] = request.temperature
+        temperature = _wire_temperature(request, model)
+        if temperature is not None:
+            body["temperature"] = temperature
         if request.max_tokens is not None:
             body[self._max_tokens_key(model)] = request.max_tokens
         if request.response_format is not None:

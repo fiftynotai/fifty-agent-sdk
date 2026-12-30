@@ -342,6 +342,7 @@ from fifty_agent_sdk.llm.types import (
     ChatMessage,
     ChatRequest,
     ChatResponse,
+    FinishReason,
     ToolCall,
     Usage,
 )
@@ -617,8 +618,17 @@ def _serialize_tool_output(
     return _UNRENDERED_TOOL_OUTPUT
 
 
-async def _accumulate_stream(llm: LLMClient, request: ChatRequest) -> tuple[str, list[str]]:
-    """Drain :meth:`LLMClient.stream` into the joined completion plus per-chunk deltas.
+_INCOMPLETE_FINISH_REASONS: Final = frozenset({"length", "content_filter", "error", "in_progress"})
+"""Finish reasons of an answer that may not be complete (BR-034).
+
+``"in_progress"`` is what a stream that ended without a terminal reason gives.
+"""
+
+
+async def _accumulate_stream(
+    llm: LLMClient, request: ChatRequest
+) -> tuple[ChatResponse, list[str]]:
+    """Drain :meth:`LLMClient.stream` into one response plus the per-chunk deltas.
 
     Stops as soon as a chunk reports a non-``"in_progress"`` finish reason.
     Empty deltas are skipped so they cannot leak into
@@ -629,45 +639,27 @@ async def _accumulate_stream(llm: LLMClient, request: ChatRequest) -> tuple[str,
         request: The :class:`fifty_agent_sdk.llm.types.ChatRequest` to stream.
 
     Returns:
-        A two-tuple ``(completion, deltas)`` where ``completion`` is the
-        concatenation of every non-empty delta and ``deltas`` is the list
-        of those deltas in order. Both are usable for downstream parsing
-        and :class:`fifty_agent_sdk.streaming.TokenEvent` replay.
+        The assembled response and its non-empty deltas in order. The
+        response's ``finish_reason`` is the terminal chunk's, or
+        ``"in_progress"`` when the stream ended without one (BR-034).
 
     Raises:
         fifty_agent_sdk.errors.LLMError: Forwarded from the underlying stream.
     """
     deltas: list[str] = []
+    finish_reason: FinishReason = "in_progress"
     async for chunk in llm.stream(request):
         if chunk.message.content:
             deltas.append(chunk.message.content)
         if chunk.finish_reason != "in_progress":
+            finish_reason = chunk.finish_reason
             break
-    return "".join(deltas), deltas
-
-
-def _synthesize_stream_response(completion: str) -> ChatResponse:
-    """Build a :class:`ChatResponse` standing in for a streamed completion.
-
-    A stream has no single :class:`ChatResponse` — :func:`_accumulate_stream`
-    drains the per-chunk responses and discards them. The ``on_llm_call``
-    observability hook is contracted to always receive a real
-    :class:`ChatResponse`, so in stream mode the loop synthesizes one from
-    the accumulated ``completion``: an ``assistant`` :class:`ChatMessage`
-    carrying the full text, zero-filled :class:`Usage` (a stream provides no
-    aggregate token counts here), and ``finish_reason="stop"``.
-
-    Args:
-        completion: The full accumulated completion string.
-
-    Returns:
-        A synthesized :class:`ChatResponse` for the ``on_llm_call`` hook.
-    """
-    return ChatResponse(
-        message=ChatMessage(role="assistant", content=completion),
+    response = ChatResponse(
+        message=ChatMessage(role="assistant", content="".join(deltas)),
         usage=Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0),
-        finish_reason="stop",
+        finish_reason=finish_reason,
     )
+    return response, deltas
 
 
 def _validate_reasoning_effort(reasoning_effort: object) -> str | None:
@@ -1274,7 +1266,8 @@ class AgentLoop:
                 request = self._build_request(working)
                 try:
                     llm_t0 = time.perf_counter()
-                    completion, deltas, response = await self._call_llm(request)
+                    response, deltas = await self._call_llm(request)
+                    completion = response.message.content
                     llm_duration_ms = (time.perf_counter() - llm_t0) * 1000
                 except LLMError as exc:
                     yield self._make_event(
@@ -1308,25 +1301,17 @@ class AgentLoop:
                 # `on_llm_call` fires once per SUCCESSFUL LLM call only — an
                 # LLMError surfaces via the Runner-tier `on_error` hook
                 # (driven by the ErrorEvent above), so firing here with no
-                # response would be ill-defined. In stream mode `_call_llm`
-                # returns `response is None` (a stream has no single
-                # response object); synthesize a minimal ChatResponse from
-                # the accumulated completion so the hook always receives a
-                # real ChatResponse. On a BR-018 retry this hook fires
+                # response would be ill-defined. In stream mode the response
+                # is assembled from the chunks. On a BR-018 retry this hook fires
                 # TWICE per outer iteration (once per inner LLM call) by
                 # design.
                 if self._hooks is not None and self._hooks.on_llm_call is not None:
-                    llm_response = (
-                        response
-                        if response is not None
-                        else _synthesize_stream_response(completion)
-                    )
                     await self._invoke_hook(
                         "on_llm_call",
                         self._hooks.on_llm_call,
                         session_id,
                         request,
-                        llm_response,
+                        response,
                         llm_duration_ms,
                     )
 
@@ -1340,12 +1325,10 @@ class AgentLoop:
                 # unrecoverable adapter/provider error — emit the same
                 # terminal ErrorEvent + fallback FinalEvent as the
                 # retry-disabled / budget-exhausted text path below, then
-                # return. In stream mode `response is None` (a stream has no
-                # single response object), so a streamed turn CANNOT go
-                # native (D5) and falls through to the text path unchanged.
+                # return.
                 # FR-001 D9: the precedence is mode-gated. Legacy and NATIVE
                 # keep it; an explicit JSON/PROSE loop turns it off (below).
-                if self._native_precedence and response is not None and response.message.tool_calls:
+                if self._native_precedence and response.message.tool_calls:
                     try:
                         parsed = self._native_parser.parse(response)
                     except ParserError as exc:
@@ -1374,11 +1357,7 @@ class AgentLoop:
                     # Native parse does not retry — leave the inner loop and
                     # continue with the unchanged branching logic below.
                     break
-                if (
-                    not self._native_precedence
-                    and response is not None
-                    and response.message.tool_calls
-                ):
+                if not self._native_precedence and response.message.tool_calls:
                     # FR-001 D9: an explicit JSON/PROSE loop never declared
                     # tools, so structured tool_calls are unrequested. Running
                     # them would put a native assistant turn before a
@@ -1505,6 +1484,13 @@ class AgentLoop:
                     tool_final_forced = True
                     continue
 
+                if response.finish_reason in _INCOMPLETE_FINISH_REASONS:
+                    # BR-034: never the text (§10), only why it stopped.
+                    _log.warning(
+                        "final_answer_incomplete",
+                        finish_reason=response.finish_reason,
+                        run_id=run_id,
+                    )
                 yield self._make_event(ThoughtEvent, sequence_box, text=parsed.thought)
                 if self._stream:
                     for delta in deltas:
@@ -1514,6 +1500,7 @@ class AgentLoop:
                     sequence_box,
                     text=parsed.content,
                     raw_completion=completion,
+                    finish_reason=response.finish_reason,
                 )
                 _log.info(
                     "agent_loop_completed",
@@ -2222,37 +2209,22 @@ class AgentLoop:
             content=content,
         )
 
-    async def _call_llm(self, request: ChatRequest) -> tuple[str, list[str], ChatResponse | None]:
+    async def _call_llm(self, request: ChatRequest) -> tuple[ChatResponse, list[str]]:
         """Call the LLM in either streaming or non-streaming mode.
-
-        Returns a tuple ``(completion, deltas, response)``:
-
-        * ``completion`` — the full completion string.
-        * ``deltas`` — the per-chunk deltas. Empty in non-stream mode; the
-          accumulated deltas in stream mode.
-        * ``response`` — the underlying :class:`ChatResponse` in non-stream
-          mode, or ``None`` in stream mode. A stream has no single response
-          object — the per-chunk responses are drained by
-          :func:`_accumulate_stream` and discarded. The ``None`` is surfaced
-          (rather than synthesized here) so the caller can decide whether a
-          synthesized response is needed; the ``on_llm_call`` fire site
-          synthesizes one only when the hook is actually wired.
 
         Args:
             request: The :class:`ChatRequest` to issue.
 
         Returns:
-            A three-tuple of the completion string, the deltas list, and the
-            :class:`ChatResponse` (``None`` in stream mode).
+            The response, assembled from the chunks in stream mode, and the
+            per-chunk deltas (empty in non-stream mode).
 
         Raises:
             fifty_agent_sdk.errors.LLMError: Forwarded from the underlying client.
         """
         if self._stream:
-            completion, deltas = await _accumulate_stream(self._llm, request)
-            return completion, deltas, None
-        response: ChatResponse = await self._llm.complete(request)
-        return response.message.content, [], response
+            return await _accumulate_stream(self._llm, request)
+        return await self._llm.complete(request), []
 
     async def _invoke_hook(self, hook_name: str, hook: Any, *args: Any) -> None:
         """Dispatch a single Loop-tier observability hook.

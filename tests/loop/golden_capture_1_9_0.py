@@ -331,8 +331,14 @@ SCENARIOS_1_9_0: dict[str, Callable[[], LoopScenario]] = {
 
 
 def serialise_events(events: list[AgentEvent]) -> list[dict[str, Any]]:
-    """``model_dump(mode="json")`` of each event, without the wall-clock ``timestamp``."""
-    return [event.model_dump(mode="json", exclude={"timestamp"}) for event in events]
+    """``model_dump(mode="json")`` of each event, without the wall-clock ``timestamp``.
+
+    ``FinalEvent.finish_reason`` is left out: the fixtures predate it (BR-034;
+    pinned by ``test_loop_finish_reason.py``).
+    """
+    return [
+        event.model_dump(mode="json", exclude={"timestamp", "finish_reason"}) for event in events
+    ]
 
 
 def _normalise_scenario(

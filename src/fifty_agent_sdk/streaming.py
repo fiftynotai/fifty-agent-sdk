@@ -24,6 +24,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fifty_agent_sdk.llm.types import FinishReason
 from fifty_agent_sdk.tools.protocol import ToolResult
 
 
@@ -221,11 +222,18 @@ class FinalEvent(_EventBase):
             parsers (and provider format detectors) rely on. The default
             of ``None`` keeps the model backward-compatible for callers
             that ignore the field.
+        finish_reason: Why the provider stopped writing this answer (BR-034).
+            ``"stop"`` is a complete answer. ``"length"``,
+            ``"content_filter"`` and ``"error"`` mean ``text`` is cut off or
+            filtered, and ``"in_progress"`` that a stream ended without
+            saying why, so ``text`` may be cut off too. ``None`` on the
+            safety-fallback paths, where no completion produced ``text``.
     """
 
     event_type: Literal["final"] = "final"
     text: str
     raw_completion: str | None = None
+    finish_reason: FinishReason | None = None
 
 
 class ErrorEvent(_EventBase):
