@@ -36,7 +36,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -519,8 +519,29 @@ async def test_non_2xx_over_length_errors_are_classified(
         "type": "ContextLengthExceeded",
         "classified_from": classified_from,
     }
-    # The message is still the openai exception's own text, unchanged by BR-021.
-    assert err.message == str(err.__cause__)
+    # Some openai 3.x releases leave a body without a `message` field out of
+    # their own text; the adapter puts it back (MG-002).
+    assert err.message.startswith(str(err.__cause__))
+    assert body in err.message or content_type != "text/plain"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("status_code", [400, 429])
+async def test_error_body_without_a_message_field_reaches_the_caller(
+    httpx_mock: HTTPXMock, status_code: int, stream: bool
+) -> None:
+    """Some openai 3.x releases report a bare ``Error code: 400`` (seen in 3.76.1; MG-002)."""
+    _respond(
+        httpx_mock,
+        json.dumps({"detail": "unknown field: foo" + "x" * 600}).encode(),
+        "application/json",
+        status_code=status_code,
+    )
+
+    err = await (_stream_error if stream else _complete_error)(_client())
+
+    assert err.message.startswith(f"Error code: {status_code} - ")
+    assert "unknown field: foo" in err.message
 
 
 async def test_stream_open_400_over_length_is_classified(httpx_mock: HTTPXMock) -> None:
@@ -572,10 +593,10 @@ async def test_mid_stream_error_event_with_context_length_code_is_classified(
             id="429_with_marker",
         ),
         pytest.param(
-            httpx.ConnectError("maximum context length"), "APIConnectionError", id="connect"
+            httpx2.ConnectError("maximum context length"), "APIConnectionError", id="connect"
         ),
         pytest.param(
-            httpx.TimeoutException("maximum context length"), "APITimeoutError", id="timeout"
+            httpx2.TimeoutException("maximum context length"), "APITimeoutError", id="timeout"
         ),
     ],
 )
@@ -720,19 +741,19 @@ async def test_only_non_event_stream_responses_are_buffered(
 ) -> None:
     """Only a non-text/event-stream response is read ahead; every one still yields its chunks (BR-021 D8).
 
-    The spy records ``httpx.Response.aread`` calls. The three event-stream
+    The spy records ``httpx2.Response.aread`` calls. The three event-stream
     rows show that, on this path, nothing else in the stack (openai 2.43.0,
     httpx, pytest-httpx) calls it on a 200 stream, so the ``text/plain``
     row's one call is the adapter's.
     """
-    reads: list[httpx.Response] = []
-    original = httpx.Response.aread
+    reads: list[httpx2.Response] = []
+    original = httpx2.Response.aread
 
-    async def spy(self: httpx.Response) -> bytes:
+    async def spy(self: httpx2.Response) -> bytes:
         reads.append(self)
         return await original(self)
 
-    monkeypatch.setattr(httpx.Response, "aread", spy)
+    monkeypatch.setattr(httpx2.Response, "aread", spy)
     _respond(httpx_mock, _VALID_SSE, content_type)
 
     chunks = [chunk async for chunk in _client().stream(_request())]
@@ -832,7 +853,7 @@ async def test_stream_content_type_is_cut_to_100_characters(httpx_mock: HTTPXMoc
     assert err.context["content_type"] == media_type[:100]
 
 
-class _ReadFailsAfter(httpx.AsyncByteStream):
+class _ReadFailsAfter(httpx2.AsyncByteStream):
     """A response body that yields ``first`` and then raises ``error``."""
 
     def __init__(self, first: bytes, error: Exception) -> None:
@@ -846,9 +867,9 @@ class _ReadFailsAfter(httpx.AsyncByteStream):
 
 async def test_read_ahead_failure_is_wrapped_with_its_httpx_type(httpx_mock: HTTPXMock) -> None:
     """A read failure while a non-event-stream body is read ahead is LLMError(type=ReadError, phase=stream) (BR-021)."""
-    error = httpx.ReadError("connection reset mid-body")
+    error = httpx2.ReadError("connection reset mid-body")
     httpx_mock.add_callback(
-        lambda request: httpx.Response(
+        lambda request: httpx2.Response(
             200,
             headers={"content-type": "text/plain"},
             stream=_ReadFailsAfter(b"partial provider text ", error),
@@ -871,9 +892,9 @@ async def test_mid_stream_read_failure_is_never_classified(httpx_mock: HTTPXMock
     classification; only the ``APIError`` arms classify.
     """
     first_event = f"data: {json.dumps(_chunk('Hello', None))}\n\n".encode()
-    error = httpx.ReadTimeout("read timed out: maximum context length")
+    error = httpx2.ReadTimeout("read timed out: maximum context length")
     httpx_mock.add_callback(
-        lambda request: httpx.Response(
+        lambda request: httpx2.Response(
             200,
             headers={"content-type": "text/event-stream"},
             stream=_ReadFailsAfter(first_event, error),
@@ -888,8 +909,15 @@ async def test_mid_stream_read_failure_is_never_classified(httpx_mock: HTTPXMock
             chunks.append(chunk.message.content)
 
     assert chunks == ["Hello"]
-    assert exc.value.__cause__ is error
-    assert exc.value.context == {"model": MODEL, "type": "ReadTimeout", "phase": "stream"}
+    # Some openai 3.x releases wrap the read timeout themselves (MG-002).
+    cause = exc.value.__cause__
+    assert cause is not None
+    assert error in (cause, cause.__cause__)
+    assert exc.value.context == {
+        "model": MODEL,
+        "type": "ReadTimeout" if cause is error else "APITimeoutError",
+        "phase": "stream",
+    }
 
 
 # --- The new except arms stay narrow --------------------------------------------------

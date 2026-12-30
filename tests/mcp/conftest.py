@@ -1,22 +1,21 @@
 """Test harnesses for :class:`fifty_agent_sdk.mcp.client.MCPClient`.
 
-The client now wraps the official ``mcp`` SDK's :class:`mcp.ClientSession`,
+The client wraps the official ``mcp`` SDK's :class:`mcp.Client`,
 so the protocol wire / JSON-RPC envelope is owned by ``mcp`` and is validated
 by the in-memory **official-client oracle** rather than a hand-rolled
 strict-JSON-RPC mock. This module ships two complementary harnesses:
 
 1. :class:`InMemorySessionTransport` + :func:`make_compat_client` — drive our
    ``MCPClient`` mapping/unwrap code through a REAL official
-   :class:`mcp.ClientSession` connected to a :class:`FastMCP` server via
-   :func:`mcp.shared.memory.create_connected_server_and_client_session`. This
+   :class:`mcp.Client` connected in-process to a :class:`MCPServer`. This
    is the compatibility oracle (learning #760 pt6): the official client/server
    pair certifies handshake + envelope; our wrapper is NOT its own oracle.
 
-2. A thin httpx-level mock (``httpx.MockTransport``) used ONLY for the
+2. A thin httpx2-level mock (``httpx2.MockTransport``) used ONLY for the
    transport-error + redaction paths (connect error / timeout / HTTP status).
    These flow through the real ``streamable_http_client`` over an injected
-   ``httpx.AsyncClient``, so the failure surfaces exactly as production would
-   (an anyio ``ExceptionGroup`` wrapping the httpx exception). The mock
+   ``httpx2.AsyncClient``, so the failure surfaces exactly as production would
+   (an anyio ``ExceptionGroup`` wrapping the httpx2 exception). The mock
    asserts request shape (L-356): every request must POST to the canonical
    URL — it is not a permissive blob.
 """
@@ -27,11 +26,10 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
-from mcp import ClientSession
-from mcp.server.fastmcp import FastMCP
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from fifty_agent_sdk.mcp import MCPClient, MCPClientConfig
@@ -51,24 +49,23 @@ ToolHandler = Callable[[dict[str, Any]], Any]
 class InMemorySessionTransport:
     """A test-only :class:`fifty_agent_sdk.mcp.transport.Transport`.
 
-    Yields a pre-built, already-``initialize()``d official
-    :class:`mcp.ClientSession` (the one created by
-    :func:`create_connected_server_and_client_session`). It satisfies the
+    Yields a pre-built, already connected official :class:`mcp.Client`. It
+    satisfies the
     ``Transport`` protocol structurally so the SAME ``MCPClient`` mapping and
     unwrap code runs against a real official client/server pair.
     """
 
-    def __init__(self, session: ClientSession) -> None:
+    def __init__(self, session: Client) -> None:
         self._session = session
 
     @asynccontextmanager
-    async def connect(self) -> AsyncIterator[ClientSession]:
+    async def connect(self) -> AsyncIterator[Client]:
         yield self._session
 
 
 @asynccontextmanager
 async def make_compat_client(
-    server: FastMCP,
+    server: MCPServer,
     *,
     auth: Any = None,
     on_tool_error: Any = None,
@@ -84,12 +81,11 @@ async def make_compat_client(
     behaviour they pin — unchanged.
     """
     config = MCPClientConfig(base_url=MCP_URL)
-    async with create_connected_server_and_client_session(server) as session:
-        await session.initialize()
+    async with Client(server) as session:
         client = MCPClient(config, auth=auth, on_tool_error=on_tool_error)
         transport = InMemorySessionTransport(session)
 
-        def _build_transport(headers: Any) -> InMemorySessionTransport:
+        def _build_transport(headers: Any, exchange: Any) -> InMemorySessionTransport:
             # discover()/invoke() resolve auth (once) BEFORE calling this, so
             # the misbehaved-callable fail-fast already happened upstream; this
             # override just yields the in-memory official session.
@@ -104,7 +100,7 @@ async def make_compat_client(
 # ---------------------------------------------------------------------------
 #
 # The MCPProvider tests need a MUTABLE catalog (refresh re-discovers a changed
-# catalog) and per-tool handlers — FastMCP declares its tools at build time, so
+# catalog) and per-tool handlers — MCPServer declares its tools at build time, so
 # instead we feed a programmable "server" through the REAL MCPClient mapping and
 # unwrap code via a fake session that returns genuine mcp.types objects. This
 # keeps MCPProvider exercising the production MCPClient.discover()/invoke()
@@ -135,7 +131,7 @@ class ControllableServer:
             Tool(
                 name=d["name"],
                 description=d.get("description", ""),
-                inputSchema=d.get(
+                input_schema=d.get(
                     "inputSchema", {"type": "object", "properties": {}, "required": []}
                 ),
             )
@@ -144,7 +140,7 @@ class ControllableServer:
         next_cursor = str(stop) if stop < len(self._catalog) else None
         if self.repeat_cursor:
             next_cursor = "0"
-        return ListToolsResult(tools=tools, nextCursor=next_cursor)
+        return ListToolsResult(tools=tools, next_cursor=next_cursor)
 
     def call_tool_result(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
         handler = self._handlers.get(name)
@@ -154,13 +150,13 @@ class ControllableServer:
             # at the MCPError-contract boundary the provider tests assert on.
             return CallToolResult(
                 content=[TextContent(type="text", text=f"unknown tool {name!r}")],
-                isError=True,
+                is_error=True,
             )
         payload = handler(arguments)
         return CallToolResult(
             content=[TextContent(type="text", text="ok")],
-            structuredContent=payload if isinstance(payload, dict) else {"result": payload},
-            isError=False,
+            structured_content=payload if isinstance(payload, dict) else {"result": payload},
+            is_error=False,
         )
 
 
@@ -206,7 +202,7 @@ def make_controllable_client(
     client = MCPClient(MCPClientConfig(base_url=MCP_URL), on_tool_error=on_tool_error)
     transport = _ControllableTransport(server)
 
-    def _build_transport(headers: Any) -> _ControllableTransport:
+    def _build_transport(headers: Any, exchange: Any) -> _ControllableTransport:
         return transport
 
     client._build_transport = _build_transport  # type: ignore[method-assign]
@@ -220,12 +216,12 @@ def controllable_server() -> ControllableServer:
 
 
 # ---------------------------------------------------------------------------
-# Thin httpx-level transport-error mock (L-356: asserts request shape)
+# Thin httpx2-level transport-error mock (L-356: asserts request shape)
 # ---------------------------------------------------------------------------
 
 
 class StrictTransportMock:
-    """Records and shape-asserts every httpx request before delegating.
+    """Records and shape-asserts every httpx2 request before delegating.
 
     Used only by the transport-error / redaction tests. It is NOT a permissive
     blob: every request must be a POST to :data:`MCP_URL`. The wrapped handler
@@ -234,11 +230,11 @@ class StrictTransportMock:
     the configured endpoint.
     """
 
-    def __init__(self, handler: Callable[[httpx.Request], httpx.Response]) -> None:
+    def __init__(self, handler: Callable[[httpx2.Request], httpx2.Response]) -> None:
         self._handler = handler
-        self.observed_requests: list[httpx.Request] = []
+        self.observed_requests: list[httpx2.Request] = []
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    def handle(self, request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST", (
             f"StrictTransportMock expected POST; got {request.method!r}"
         )
@@ -250,21 +246,21 @@ class StrictTransportMock:
 
 
 def make_strict_http_client(
-    handler: Callable[[httpx.Request], httpx.Response],
-) -> tuple[httpx.AsyncClient, StrictTransportMock]:
-    """Build an injectable httpx client whose transport asserts request shape.
+    handler: Callable[[httpx2.Request], httpx2.Response],
+) -> tuple[httpx2.AsyncClient, StrictTransportMock]:
+    """Build an injectable httpx2 client whose transport asserts request shape.
 
     Returns the client and the :class:`StrictTransportMock` so a test can
     inspect ``observed_requests``.
     """
     mock = StrictTransportMock(handler)
-    client = httpx.AsyncClient(transport=httpx.MockTransport(mock.handle))
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock.handle))
     return client, mock
 
 
 @pytest.fixture
-def fastmcp_server() -> FastMCP:
-    """A fresh FastMCP test server with sanitised tools per test."""
+def fastmcp_server() -> MCPServer:
+    """A fresh MCPServer test server with sanitised tools per test."""
     from ._fastmcp_server import build_test_server
 
     return build_test_server()

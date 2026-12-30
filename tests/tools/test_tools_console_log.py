@@ -12,7 +12,7 @@ server's own message) and the three ``mcp.tool_error_hook_*`` calls
 held one of the seven characters listed below; 24.1.0 always), so a control
 character in it reached the log output: measured with structlog 26.1.0 and
 24.1.0 on CPython 3.11.15, 3.13.2 and 3.14.3, through the controllable transport below
-and through real in-memory ``mcp`` sessions (a FastMCP server with a tool
+and through real in-memory ``mcp`` sessions (a MCPServer server with a tool
 named ``find`` + ESC + ``[2J``, and a low-level server whose ``tools/list``
 raised that kind of message) (BR-028 evidence, P1c). Each value is now
 written through ``_model_json.escape_for_log``: each control character
@@ -71,8 +71,7 @@ from typing import Any
 
 import pytest
 import structlog
-from mcp.shared.exceptions import McpError
-from mcp.types import ErrorData
+from mcp import MCPError as ProtocolError
 
 from fifty_agent_sdk.tools.mcp_provider import MCPProvider, RefreshSummary
 from fifty_agent_sdk.tools.protocol import ToolResult, ToolSchema
@@ -149,7 +148,7 @@ async def _refresh_failure(server: ControllableServer, message: str) -> list[str
     def flaky_list() -> Any:
         if fail_next:
             fail_next.clear()
-            raise McpError(ErrorData(code=-32000, message=message))
+            raise ProtocolError(code=-32000, message=message)
         return real_list()
 
     server.list_tools_result = flaky_list  # type: ignore[method-assign]

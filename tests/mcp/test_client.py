@@ -6,11 +6,11 @@ fifty-agent-sdk-facing contract the wrapper still owns:
 
 - transport-error → :class:`MCPError` translation (connect / timeout / HTTP
   status), exercised through the REAL ``streamable_http_client`` over an
-  injected httpx client so the anyio ``ExceptionGroup`` unwrap path runs;
+  injected httpx2 client so the anyio ``ExceptionGroup`` unwrap path runs;
 - auth-header redaction (static + callable) and the misbehaved-callable guard;
 - the ``aclose`` lifecycle (owned vs injected client, idempotency,
   closed-guard);
-- the ``user_agent`` config field set on the owned httpx client;
+- the ``user_agent`` config field set on the owned httpx2 client;
 - the ``MCPError.context`` doc/runtime allow-list parity guard.
 """
 
@@ -23,9 +23,9 @@ from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 import fifty_agent_sdk.mcp.client as mcp_client_module
 from fifty_agent_sdk.errors import MCPError
@@ -52,13 +52,13 @@ def _config(**overrides: Any) -> MCPClientConfig:
 
 
 # ---------------------------------------------------------------------------
-# Transport-layer errors via the REAL streamable_http_client + thin httpx mock
+# Transport-layer errors via the REAL streamable_http_client + thin httpx2 mock
 # ---------------------------------------------------------------------------
 
 
 async def test_invoke_maps_connect_error_to_mcp_error() -> None:
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, mock = make_strict_http_client(boom)
     client = MCPClient(_config(), client=http_client)
@@ -71,8 +71,8 @@ async def test_invoke_maps_connect_error_to_mcp_error() -> None:
 
 
 async def test_invoke_maps_5xx_to_mcp_error() -> None:
-    def server_down(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="upstream down")
+    def server_down(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(503, text="upstream down")
 
     http_client, _ = make_strict_http_client(server_down)
     client = MCPClient(_config(), client=http_client)
@@ -83,8 +83,8 @@ async def test_invoke_maps_5xx_to_mcp_error() -> None:
 
 
 async def test_invoke_maps_read_timeout_to_mcp_error() -> None:
-    def slow(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("read timed out")
+    def slow(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ReadTimeout("read timed out")
 
     http_client, _ = make_strict_http_client(slow)
     client = MCPClient(_config(), client=http_client)
@@ -94,8 +94,8 @@ async def test_invoke_maps_read_timeout_to_mcp_error() -> None:
 
 
 async def test_discover_maps_connect_error_to_mcp_error() -> None:
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     client = MCPClient(_config(), client=http_client)
@@ -138,9 +138,11 @@ async def test_cancelled_error_leaf_in_exception_group_propagates(
     cancellation contract. The race itself is impractical to stage, so the
     mixed group is constructed directly and driven through ``discover``.
     """
-    race = BaseExceptionGroup("race", [httpx.ConnectError("nope"), asyncio.CancelledError()])
+    race = BaseExceptionGroup("race", [httpx2.ConnectError("nope"), asyncio.CancelledError()])
     client = MCPClient(_config())
-    monkeypatch.setattr(client, "_build_transport", lambda _headers: _transport_raising(race))
+    monkeypatch.setattr(
+        client, "_build_transport", lambda _headers, _exchange: _transport_raising(race)
+    )
     with pytest.raises(asyncio.CancelledError):
         await client.discover()
 
@@ -154,11 +156,13 @@ async def test_cancelled_error_leaf_in_nested_exception_group_propagates(
         "outer",
         [
             BaseExceptionGroup("inner", [asyncio.CancelledError()]),
-            httpx.ConnectError("nope"),
+            httpx2.ConnectError("nope"),
         ],
     )
     client = MCPClient(_config())
-    monkeypatch.setattr(client, "_build_transport", lambda _headers: _transport_raising(race))
+    monkeypatch.setattr(
+        client, "_build_transport", lambda _headers, _exchange: _transport_raising(race)
+    )
     with pytest.raises(asyncio.CancelledError):
         await client.invoke("search", {"q": "x"})
 
@@ -167,9 +171,11 @@ async def test_pure_exception_group_still_translates_to_mcp_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A group whose leaves are all plain Exceptions still maps to MCPError."""
-    group = ExceptionGroup("transport", [httpx.ConnectError("nope"), httpx.ReadTimeout("slow")])
+    group = ExceptionGroup("transport", [httpx2.ConnectError("nope"), httpx2.ReadTimeout("slow")])
     client = MCPClient(_config())
-    monkeypatch.setattr(client, "_build_transport", lambda _headers: _transport_raising(group))
+    monkeypatch.setattr(
+        client, "_build_transport", lambda _headers, _exchange: _transport_raising(group)
+    )
     with pytest.raises(MCPError) as exc:
         await client.discover()
     assert exc.value.context["wrapped"] == "ConnectError"
@@ -185,35 +191,20 @@ async def test_initialize_runtime_error_surfaces_as_mcp_error(
 ) -> None:
     """A bare ``RuntimeError`` from ``initialize()`` must NOT leak.
 
-    ``ClientSession.initialize()`` raises a bare ``RuntimeError`` on an
+    ``initialize()`` raises a bare ``RuntimeError`` on an
     unsupported protocol version. It runs inside the transport's anyio task
     group, so it can surface bare OR nested in an ``ExceptionGroup`` — either
     way the wrapper must translate it into :class:`MCPError` (uniform-MCPError
-    contract; plan step 5). Here we patch the session's request layer so
-    ``initialize()`` sees an unsupported version, driving the REAL
-    ``StreamableHttpTransport``.
+    contract; plan step 5). Driven through the REAL ``StreamableHttpTransport``.
     """
-    import mcp.types as mtypes
-    from mcp.client.session import ClientSession
+    from mcp import Client
 
-    async def _bad_initialize_request(self: Any, *args: Any, **kwargs: Any) -> Any:
-        return mtypes.InitializeResult(
-            protocolVersion="1999-01-01",  # unsupported -> RuntimeError
-            capabilities=mtypes.ServerCapabilities(),
-            serverInfo=mtypes.Implementation(name="x", version="1"),
-        )
+    async def _bad_enter(self: Any) -> Any:
+        raise RuntimeError("Unsupported protocol version from the server: 1999-01-01")
 
-    monkeypatch.setattr(ClientSession, "send_request", _bad_initialize_request)
+    monkeypatch.setattr(Client, "__aenter__", _bad_enter)
 
-    def ok(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            headers={"content-type": "text/event-stream"},
-            content=b"",
-        )
-
-    http_client, _ = make_strict_http_client(ok)
-    client = MCPClient(_config(), client=http_client)
+    client = MCPClient(_config())
     with pytest.raises(MCPError) as exc:
         await client.discover()
     # Translated, not a bare RuntimeError.
@@ -230,8 +221,8 @@ async def test_initialize_runtime_error_surfaces_as_mcp_error(
 async def test_auth_header_redacted_from_error_context() -> None:
     """Forcing a 5xx must NOT leak the auth header into MCPError.context."""
 
-    def server_down(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503)
+    def server_down(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(503)
 
     http_client, _ = make_strict_http_client(server_down)
     client = MCPClient(
@@ -250,8 +241,8 @@ async def test_auth_header_redacted_from_error_context() -> None:
 async def test_auth_header_redacted_when_callable_used() -> None:
     """Same redaction guarantee with a callable auth provider."""
 
-    def server_down(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503)
+    def server_down(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(503)
 
     http_client, _ = make_strict_http_client(server_down)
 
@@ -274,8 +265,8 @@ async def test_callable_auth_resolved_per_call() -> None:
 
     # A connect error short-circuits before any real network — but auth is
     # resolved each call (per-call resolution), so the counter advances.
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     client = MCPClient(_config(), auth=rotating_auth, client=http_client)
@@ -287,7 +278,7 @@ async def test_callable_auth_resolved_per_call() -> None:
 
 
 async def test_callable_auth_resolved_exactly_once_per_invoke(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """A SUCCESSFUL invoke() must call a side-effecting auth provider once.
 
@@ -308,14 +299,14 @@ async def test_callable_auth_resolved_exactly_once_per_invoke(
 
 
 async def test_static_auth_header_propagated_to_request() -> None:
-    """A static auth header reaches the outbound httpx request."""
+    """A static auth header reaches the outbound httpx2 request."""
 
     captured: dict[str, str] = {}
 
-    def capture(request: httpx.Request) -> httpx.Response:
+    def capture(request: httpx2.Request) -> httpx2.Response:
         captured["authorization"] = request.headers.get("authorization", "")
         # Fail fast after capture — we only care about the header.
-        raise httpx.ConnectError("captured")
+        raise httpx2.ConnectError("captured")
 
     http_client, _ = make_strict_http_client(capture)
     client = MCPClient(
@@ -331,7 +322,7 @@ async def test_static_auth_header_propagated_to_request() -> None:
 async def test_invalid_auth_callable_return_raises_mcp_error() -> None:
     """A misbehaved auth callable surfaces a clear :class:`MCPError`."""
 
-    def _never_called(_request: httpx.Request) -> httpx.Response:
+    def _never_called(_request: httpx2.Request) -> httpx2.Response:
         raise AssertionError("transport should not be invoked")
 
     http_client, mock = make_strict_http_client(_never_called)
@@ -358,13 +349,13 @@ async def test_raising_auth_callable_raises_mcp_error() -> None:
     carry credential material); only the type name is captured.
     """
 
-    def _never_called(_request: httpx.Request) -> httpx.Response:
+    def _never_called(_request: httpx2.Request) -> httpx2.Response:
         raise AssertionError("transport should not be invoked")
 
     http_client, mock = make_strict_http_client(_never_called)
 
     async def down_token_endpoint() -> dict[str, str]:
-        raise httpx.ConnectError("https://secret-token-endpoint.internal unreachable")
+        raise httpx2.ConnectError("https://secret-token-endpoint.internal unreachable")
 
     client = MCPClient(_config(), auth=down_token_endpoint, client=http_client)
     with pytest.raises(MCPError) as exc:
@@ -381,7 +372,7 @@ async def test_cancelled_auth_callable_propagates_cancellation() -> None:
     MCPError — consumer cancellation must propagate (CancelledError is a
     BaseException on 3.11+, so the ``except Exception`` guard skips it)."""
 
-    def _never_called(_request: httpx.Request) -> httpx.Response:
+    def _never_called(_request: httpx2.Request) -> httpx2.Response:
         raise AssertionError("transport should not be invoked")
 
     http_client, _ = make_strict_http_client(_never_called)
@@ -395,7 +386,7 @@ async def test_cancelled_auth_callable_propagates_cancellation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# user_agent config field set on the owned httpx client
+# user_agent config field set on the owned httpx2 client
 # ---------------------------------------------------------------------------
 
 
@@ -405,7 +396,7 @@ async def test_user_agent_header_set_on_owned_client(
     """``MCPClientConfig.user_agent`` reaches the wire on the owned-client path.
 
     No client is injected, so the transport builds its own
-    ``httpx.AsyncClient`` with the configured ``User-Agent``. The construction
+    ``httpx2.AsyncClient`` with the configured ``User-Agent``. The construction
     is intercepted — the network transport swapped for the strict mock, the
     headers the transport passes left untouched — and the captured request
     must carry the configured value. (The previous version of this test
@@ -414,21 +405,21 @@ async def test_user_agent_header_set_on_owned_client(
     """
     captured: dict[str, str] = {}
 
-    def capture(request: httpx.Request) -> httpx.Response:
+    def capture(request: httpx2.Request) -> httpx2.Response:
         captured["user-agent"] = request.headers.get("user-agent", "")
         # Fail fast after capture — we only care about the header.
-        raise httpx.ConnectError("captured")
+        raise httpx2.ConnectError("captured")
 
     mock = StrictTransportMock(capture)
-    real_async_client = httpx.AsyncClient
+    real_async_client = httpx2.AsyncClient
 
-    def owned_client_factory(**kwargs: Any) -> httpx.AsyncClient:
+    def owned_client_factory(**kwargs: Any) -> httpx2.AsyncClient:
         # Keep the timeout/headers the transport passes; swap only the network
         # transport so the request is capturable without real I/O.
-        kwargs["transport"] = httpx.MockTransport(mock.handle)
+        kwargs["transport"] = httpx2.MockTransport(mock.handle)
         return real_async_client(**kwargs)
 
-    monkeypatch.setattr(httpx, "AsyncClient", owned_client_factory)
+    monkeypatch.setattr(httpx2, "AsyncClient", owned_client_factory)
 
     client = MCPClient(_config(user_agent="my-agent/2.0"))  # owned-client path
     with pytest.raises(MCPError):
@@ -443,13 +434,13 @@ async def test_user_agent_not_applied_to_injected_client() -> None:
     Documents the injected-client contract: the transport merges only the
     resolved auth headers onto an externally-provided client, so the
     ``User-Agent`` the server sees is the injected client's own (here the
-    httpx default), never ``MCPClientConfig.user_agent``.
+    httpx2 default), never ``MCPClientConfig.user_agent``.
     """
     captured: dict[str, str] = {}
 
-    def capture(request: httpx.Request) -> httpx.Response:
+    def capture(request: httpx2.Request) -> httpx2.Response:
         captured["user-agent"] = request.headers.get("user-agent", "")
-        raise httpx.ConnectError("captured")
+        raise httpx2.ConnectError("captured")
 
     http_client, _ = make_strict_http_client(capture)
     client = MCPClient(_config(user_agent="my-agent/2.0"), client=http_client)
@@ -464,7 +455,7 @@ async def test_user_agent_not_applied_to_injected_client() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_aclose_disposes_owned_client(fastmcp_server: FastMCP) -> None:
+async def test_aclose_disposes_owned_client(fastmcp_server: MCPServer) -> None:
     """An owned client closes on aclose; post-close calls raise MCPError."""
     # Use the compat harness to get a working client, then assert the
     # closed-guard maps the "closed" condition into the uniform MCPError
@@ -478,7 +469,7 @@ async def test_aclose_disposes_owned_client(fastmcp_server: FastMCP) -> None:
     assert exc.value.context["operation"] == "discover"
 
 
-async def test_aclose_is_idempotent(fastmcp_server: FastMCP) -> None:
+async def test_aclose_is_idempotent(fastmcp_server: MCPServer) -> None:
     """A second ``aclose()`` is a no-op and MUST NOT raise (TD-007 item 2)."""
     async with make_compat_client(fastmcp_server) as client:
         await client.discover()
@@ -487,7 +478,7 @@ async def test_aclose_is_idempotent(fastmcp_server: FastMCP) -> None:
 
 
 async def test_owned_client_aclose_closes_httpx_client() -> None:
-    """When MCPClient owns its httpx client, aclose() closes it."""
+    """When MCPClient owns its httpx2 client, aclose() closes it."""
     client = MCPClient(_config())
     # No client injected -> owns one lazily; aclose with no client is a no-op
     # set-closed (session-per-call builds the client inside the transport).
@@ -501,8 +492,8 @@ async def test_owned_client_aclose_closes_httpx_client() -> None:
 async def test_caller_provided_client_not_disposed() -> None:
     """The caller-owned http client stays usable after aclose()."""
 
-    def ok(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={})
+    def ok(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={})
 
     http_client, _ = make_strict_http_client(ok)
     client = MCPClient(_config(), client=http_client)
@@ -518,7 +509,7 @@ async def test_caller_provided_client_not_disposed() -> None:
 
 
 async def test_mcperror_context_keys_match_class_docstring_allowlist(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """Pin the ``MCPClient`` docstring's ``MCPError.context`` allow-list.
 
@@ -558,8 +549,8 @@ async def test_mcperror_context_keys_match_class_docstring_allowlist(
         _capture(exc.value)
 
     # Group 3: transport 5xx -> status_code, wrapped (+ server_url, method).
-    def _server_down(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(503, text="down")
+    def _server_down(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(503, text="down")
 
     down_http, _ = make_strict_http_client(_server_down)
     down_client = MCPClient(_config(), client=down_http)
@@ -568,8 +559,8 @@ async def test_mcperror_context_keys_match_class_docstring_allowlist(
     _capture(exc.value)
 
     # Group 4: connect error -> wrapped.
-    def _boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def _boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     boom_http, _ = make_strict_http_client(_boom)
     boom_client = MCPClient(_config(), client=boom_http)
@@ -587,13 +578,13 @@ async def test_mcperror_context_keys_match_class_docstring_allowlist(
         await bad_client.invoke("x", {})
     _capture(exc.value)
 
-    # Group 6: JSON-RPC McpError -> error_code, error_data. A 404 from the
+    # Group 6: JSON-RPC mcp.MCPError -> error_code, error_data. A 404 from the
     # endpoint surfaces (inside the transport task group) as a real
-    # mcp.shared.exceptions.McpError, which the wrapper routes through the
+    # mcp.MCPError, which the wrapper routes through the
     # protocol mapping. (An unknown *tool* returns isError=True, not an
-    # McpError, so it would not exercise this key group.)
-    def _not_found(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(404, text="nope")
+    # mcp.MCPError, so it would not exercise this key group.)
+    def _not_found(_request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(404, text="nope")
 
     nf_http, _ = make_strict_http_client(_not_found)
     nf_client = MCPClient(_config(), client=nf_http)

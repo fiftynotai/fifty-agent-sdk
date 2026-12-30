@@ -58,19 +58,19 @@ class MCPError(AgentSdkError):
     """MCP transport, protocol, or session failure (a genuine system error).
 
     Raised by :class:`fifty_agent_sdk.mcp.client.MCPClient`, which wraps the
-    official ``mcp`` SDK's :class:`mcp.ClientSession`, for:
+    official ``mcp`` SDK's :class:`mcp.Client`, for:
 
     - Transport failures (connection refused, timeout, non-2xx HTTP) — the
-      underlying ``httpx`` exception is unwrapped from the ``mcp`` transport's
+      underlying ``httpx2`` exception is unwrapped from the ``mcp`` transport's
       anyio ``ExceptionGroup`` and translated here.
     - Protocol/handshake failures and server-returned JSON-RPC errors
-      surfaced by the SDK as :class:`mcp.shared.exceptions.McpError`
+      surfaced by the SDK as :class:`mcp.MCPError`
       (``error.code``/``error.data``).
     - Session/handshake :class:`RuntimeError`s (e.g. an unsupported protocol
       version) and use after :meth:`fifty_agent_sdk.mcp.client.MCPClient.aclose`.
 
     The wrapping guarantees the uniform-MCPError contract (TD-007) for these
-    fatal paths: neither ``mcp``'s ``McpError`` nor any ``httpx`` exception
+    fatal paths: neither ``mcp``'s ``MCPError`` nor any ``httpx2`` exception
     leaks from :meth:`fifty_agent_sdk.mcp.client.MCPClient.discover`/``invoke``.
 
     A per-call ``tools/call`` result carrying ``isError=True`` does NOT raise
@@ -84,8 +84,8 @@ class MCPError(AgentSdkError):
 
     ``context`` typically carries ``server_url``, ``method``, ``tool_name``,
     ``error_code``, ``error_data``, ``status_code``, ``operation``, or
-    ``wrapped`` (the underlying httpx exception class name). It NEVER includes
-    auth headers — auth lives on the httpx client and is stripped before
+    ``wrapped`` (the underlying httpx2 exception class name). It NEVER includes
+    auth headers — auth lives on the HTTP client and is stripped before
     recording (see :class:`fifty_agent_sdk.mcp.client.MCPClient`).
 
     Because :class:`MCPError` is an :class:`AgentSdkError`, when one DOES occur

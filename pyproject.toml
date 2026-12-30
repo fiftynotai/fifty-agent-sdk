@@ -34,14 +34,15 @@ dependencies = [
     # ChatRequest's named-tool choice uses TypedDict. Importing it from
     # typing_extensions is required by Pydantic on Python 3.11.
     "typing-extensions>=4.6.1",
-    "httpx>=0.26.0",
+    # The HTTP library of openai 3.x and mcp 2.x, used directly by the MCP
+    # transport and in both clients' types. Same floor as openai 3.0.0.
+    "httpx2>=2.12.0,<3.0.0",
     "structlog>=24.1.0",
-    "openai>=1.30.0,<3.0.0",
+    "openai>=3.0.0,<4.0.0",
     # Official MCP SDK. Standard-only: the MCP path is the ONLY MCP path, so
-    # this is a core dependency, not an optional extra. Floor pinned at the
-    # probed 1.27.0; <2.0.0 ceiling because FastMCP/transport surfaces drift
-    # across minors (re-probe the live API before coding against new minors).
-    "mcp>=1.27.0,<2.0.0",
+    # this is a core dependency, not an optional extra. Floor 2.4.0 (MG-001):
+    # the first release whose Client can skip the tools/list per call.
+    "mcp>=2.4.0,<3.0.0",
 ]
 
 [project.urls]
@@ -74,27 +75,25 @@ dev = [
     # PRs (.github/dependabot.yml) that this same gate validates.
     #
     # These pins are a FORWARD GUARD, not a repair: the tree is currently clean
-    # under both ruff 0.16.0 and mypy 2.3.0 (measured), because the markdown
-    # that 0.16.0 reddened was reformatted before this pin landed. What the pin
+    # under both ruff 0.17.8 and mypy 2.5.0 (measured, TD-011). What the pin
     # buys is that the NEXT such release cannot change the verdict without a
-    # reviewable diff. Re-check before accepting ruff >=0.16: it also adopts
-    # markdown formatting, which grows the format file-set from the .py files
-    # to every .md in the tree — including untracked local dirs CI cannot see,
-    # so re-verify local and CI report the same file count after the bump.
-    "pytest>=7.4.0,<10.0.0",
+    # reviewable diff. ruff formats every .md in the tree too — including
+    # untracked local dirs CI cannot see, so re-verify local and CI report the
+    # same file count after a bump.
+    "pytest>=9.0.0,<10.0.0",
     "pytest-asyncio>=0.23.0,<2.0.0",
     "pytest-cov>=4.1.0,<8.0.0",
-    # The two pre-1.0 harness packages take MINOR ceilings, not major ones. For
-    # a 0.x package a `<1.0.0` bound is functionally no bound: it permits every
-    # future minor, and those are exactly where a 0.x project ships breaking
-    # changes (pytest-httpx tracks httpx). It also silences the update path —
-    # Dependabot only opens a PR when the new version falls OUTSIDE the
-    # declared range, so a `<1.0.0` ceiling means no bump is ever proposed and
-    # the ceiling never engages. A minor ceiling stays patch-permissive and
-    # puts the next minor in front of a reviewer with CI attached.
-    "pytest-httpx>=0.30.0,<0.37.0",
-    "ruff==0.16.0",
-    "mypy==2.3.0",
+    # 1.0.0 is the first release that intercepts httpx2 (MG-002).
+    "pytest-httpx[httpx2]>=1.0.0,<2.0.0",
+    # Test-only: openai 3.x still accepts an httpx.AsyncClient, and MCPClient
+    # refuses one by name.
+    "httpx>=0.28.0,<1.0.0",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    # A pre-1.0 package takes a MINOR ceiling, not a major one: `<1.0.0`
+    # permits every future minor, which is where a 0.x project ships breaking
+    # changes, and Dependabot only opens a PR for a version OUTSIDE the
+    # declared range, so no bump would ever be proposed.
     "aiosqlite>=0.19.0,<0.23.0",
     # fakeredis must track the redis major version (redis>=5.0.0 above):
     # the SDK relies on 5.x async semantics — aclose(), pipeline(transaction=True).

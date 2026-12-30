@@ -20,9 +20,9 @@ unsupported private-symbol workaround (importing
 * the hook is structurally unreachable on the fatal transport path (the
   BR-005 recoverable/fatal split, client tier).
 
-The recoverable scenarios are driven through the in-memory FastMCP oracle
+The recoverable scenarios are driven through the in-memory MCPServer oracle
 (``boom`` raises ``ToolError("safe message")``); the fatal scenario uses the
-strict httpx transport mock. No ``unittest.mock``, no network.
+strict httpx2 transport mock. No ``unittest.mock``, no network.
 """
 
 from __future__ import annotations
@@ -31,10 +31,10 @@ import asyncio
 import functools
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 import structlog
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 from fifty_agent_sdk.errors import MCPError
 from fifty_agent_sdk.mcp import MCPClient, MCPClientConfig
@@ -43,7 +43,7 @@ from fifty_agent_sdk.mcp.client import _MCPCallError
 from .conftest import MCP_URL, make_compat_client, make_strict_http_client
 
 BOUNDED_MESSAGE = "MCP tool 'boom' returned isError=True"
-"""The 1.3.0 bounded default for the FastMCP ``boom`` tool — the fallback."""
+"""The 1.3.0 bounded default for the MCPServer ``boom`` tool — the fallback."""
 
 
 # --- Test doubles ---------------------------------------------------------
@@ -84,7 +84,7 @@ def _hook_logs(logs: list[dict[str, Any]], event: str) -> list[dict[str, Any]]:
 
 
 async def test_on_tool_error_receives_bounded_message_and_raw_content(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """The hook is called once with the bounded message AND the raw content (BR-010).
 
@@ -108,7 +108,7 @@ async def test_on_tool_error_receives_bounded_message_and_raw_content(
 
 
 async def test_on_tool_error_replacement_becomes_the_call_error_message(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """The returned string replaces ``message``; ``content`` is preserved (BR-010)."""
     screen = _RecordingScreen("redacted business failure")
@@ -121,7 +121,7 @@ async def test_on_tool_error_replacement_becomes_the_call_error_message(
 
 
 async def test_on_tool_error_absent_leaves_message_byte_for_byte_unchanged(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """Flag-off is byte-for-byte the 1.3.0 path — omitted AND explicit ``None`` (BR-010).
 
@@ -141,7 +141,7 @@ async def test_on_tool_error_absent_leaves_message_byte_for_byte_unchanged(
 
 
 async def test_on_tool_error_not_called_on_successful_result(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """A successful ``tools/call`` returns untouched and never reaches the hook."""
     screen = _RecordingScreen()
@@ -158,7 +158,7 @@ async def test_on_tool_error_not_called_on_successful_result(
 
 
 async def test_on_tool_error_raising_hook_falls_back_to_bounded_message(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """A raising hook never propagates; the original bounded message is used (BR-010)."""
     screen = _RaisingScreen(RuntimeError("screen exploded"))
@@ -171,7 +171,7 @@ async def test_on_tool_error_raising_hook_falls_back_to_bounded_message(
 
 
 async def test_on_tool_error_raising_hook_logs_warning_without_exception_text(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """``mcp.tool_error_hook_failed`` carries the type only — never text or content.
 
@@ -202,7 +202,7 @@ async def test_on_tool_error_raising_hook_logs_warning_without_exception_text(
     ids=["none", "int", "bytes", "dict", "list", "object"],
 )
 async def test_on_tool_error_non_str_return_falls_back_to_bounded_message(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
     returned: Any,
 ) -> None:
     """A non-``str`` return is rejected and logged ``mcp.tool_error_hook_invalid``."""
@@ -227,7 +227,7 @@ async def test_on_tool_error_non_str_return_falls_back_to_bounded_message(
     ids=["empty", "spaces", "whitespace"],
 )
 async def test_on_tool_error_blank_return_falls_back_to_bounded_message(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
     returned: str,
 ) -> None:
     """A blank/whitespace-only return is rejected — ``error`` can never be empty."""
@@ -249,7 +249,7 @@ async def test_on_tool_error_blank_return_falls_back_to_bounded_message(
 # ---------------------------------------------------------------------------
 
 
-async def test_on_tool_error_async_hook_is_awaited(fastmcp_server: FastMCP) -> None:
+async def test_on_tool_error_async_hook_is_awaited(fastmcp_server: MCPServer) -> None:
     """An ``async def`` screen's RESOLVED string is used (the isawaitable branch)."""
     seen: list[str] = []
 
@@ -267,7 +267,7 @@ async def test_on_tool_error_async_hook_is_awaited(fastmcp_server: FastMCP) -> N
 
 
 async def test_on_tool_error_sync_hook_result_is_used_directly(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
 ) -> None:
     """A plain ``def`` screen works and its value is not awaited."""
 
@@ -302,7 +302,7 @@ class _CallableScreen:
     ids=["partial", "callable_object"],
 )
 async def test_on_tool_error_accepts_partial_and_callable_object(
-    fastmcp_server: FastMCP,
+    fastmcp_server: MCPServer,
     hook: Any,
     expected: str,
 ) -> None:
@@ -314,7 +314,7 @@ async def test_on_tool_error_accepts_partial_and_callable_object(
     assert result.message == expected
 
 
-async def test_on_tool_error_cancelled_error_propagates(fastmcp_server: FastMCP) -> None:
+async def test_on_tool_error_cancelled_error_propagates(fastmcp_server: MCPServer) -> None:
     """``asyncio.CancelledError`` is re-raised untouched, never swallowed (BR-010).
 
     The one carve-out from the fall-back-to-the-bounded-message policy: consumer
@@ -345,8 +345,8 @@ async def test_on_tool_error_never_fires_on_transport_error() -> None:
     connection can NEVER be screened into a recoverable observation.
     """
 
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     screen = _RecordingScreen("should never be used")
@@ -370,8 +370,8 @@ async def test_on_tool_error_does_not_put_content_or_headers_in_mcp_error_contex
     logs a header dict, and it adds no key to any ``MCPError.context``.
     """
 
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     screen = _RecordingScreen("should never be used")

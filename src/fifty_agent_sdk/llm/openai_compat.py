@@ -69,7 +69,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     ``UndecodableProviderBody`` and ``ErrorEnvelopeProviderBody`` the
     decoded body is the body's bytes read as UTF-8, invalid bytes as
     U+FFFD, whatever ``charset`` the Content-Type names (BR-023 round 2):
-    ``httpx``'s ``Response.text`` decodes with that charset, and for some
+    ``httpx2``'s ``Response.text`` decodes with that charset, and for some
     labels it raises (measured: ``utf-16`` and ``utf-32`` on a UTF-8 body,
     ``hex``, ``base64``, ``rot13``). So a body actually encoded in UTF-16
     or UTF-32 is quoted as its UTF-8 reading, NUL characters included, and
@@ -87,7 +87,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     decodes the body with ``parse()`` in a separate step. Only that step's
     ``ValueError`` and ``RecursionError`` become provider-body errors. An
     error while encoding the request propagates unchanged, with nothing
-    sent: ``UnicodeEncodeError`` for a non-ASCII API key (``httpx`` encodes
+    sent: ``UnicodeEncodeError`` for a non-ASCII API key (``httpx2`` encodes
     headers as ASCII) or for a surrogate code point in a field the adapter
     sends as it is, such as a user or system message (the ``openai`` client
     encodes the body as strict UTF-8; the fields the model writes are escaped
@@ -156,7 +156,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     ``APIError`` for a mid-stream error event, so no rate limit was
     measured there. It is never applied to ``UndecodableProviderBody`` from
     ``stream()``, whose message holds no provider text, to any other
-    failure while a stream is read (an ``httpx`` read error, for example),
+    failure while a stream is read (an ``httpx2`` read error, for example),
     or to the bodies the list above leaves unhandled. When the full text
     contains ``max_prompt_length``, ``context_length_exceeded`` or
     ``maximum context length`` (compared case-insensitively), or the
@@ -256,14 +256,16 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from collections.abc import AsyncIterator
 from types import TracebackType
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeGuard, get_args
 
-import httpx
+import httpx2
 from openai import (
     APIConnectionError,
     APIError,
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     RateLimitError,
@@ -373,6 +375,17 @@ _NO_DEFAULT_TEMPERATURE_MODEL_RE = re.compile(
 )
 
 
+def _is_http_response(value: object) -> TypeGuard[httpx2.Response]:
+    """Whether ``value`` is a response of ``httpx2``, or of the older ``httpx``.
+
+    ``openai`` 3.x still accepts an ``httpx.AsyncClient`` (MG-002), whose
+    responses have the same members. ``httpx`` is looked up rather than
+    imported: this package does not depend on it.
+    """
+    legacy = getattr(sys.modules.get("httpx"), "Response", None)
+    return isinstance(value, httpx2.Response) or (legacy is not None and isinstance(value, legacy))
+
+
 def _wire_temperature(request: ChatRequest, model: str) -> float | None:
     """The ``temperature`` to send, or ``None`` to leave the key out (BR-036).
 
@@ -434,6 +447,37 @@ def _classify(context: dict[str, Any], text: str, code: object = None) -> dict[s
     return {**context, "type": "ContextLengthExceeded", "classified_from": context["type"]}
 
 
+def _excerpt(text: str) -> str:
+    """The start of ``text``, marked when it was cut."""
+    if len(text) <= _MAX_PROVIDER_BODY_EXCERPT:
+        return text
+    return text[:_MAX_PROVIDER_BODY_EXCERPT] + _PROVIDER_BODY_TRUNCATION_MARKER
+
+
+def _error_text(error: APIError) -> tuple[str, str]:
+    """The message for ``error``, and the full text to classify it on (MG-002).
+
+    ``openai`` 3.x (seen in 3.76.1, not 3.0.0) puts only a JSON body's ``message`` field into the
+    exception text, so a plain-text body, or JSON without that field, would
+    reach the caller as a bare ``"Error code: 400"``. Such a body is appended,
+    cut to :data:`_MAX_PROVIDER_BODY_EXCERPT` characters in the message.
+    """
+    text = str(error)
+    body = error.body
+    if not isinstance(error, APIStatusError) or not body:
+        return text, text
+    if text != f"Error code: {error.status_code}":
+        return text, text
+    if isinstance(body, str):
+        detail = body.strip()
+    else:
+        try:
+            detail = json.dumps(body, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            return text, text
+    return f"{text} - {_excerpt(detail)}", f"{text} - {detail}"
+
+
 def _provider_body_error(
     text: str,
     *,
@@ -466,14 +510,10 @@ def _provider_body_error(
     Returns:
         The error to raise.
     """
-    stripped = text.strip()
-    excerpt = stripped[:_MAX_PROVIDER_BODY_EXCERPT]
-    if len(stripped) > _MAX_PROVIDER_BODY_EXCERPT:
-        excerpt += _PROVIDER_BODY_TRUNCATION_MARKER
     context: dict[str, Any] = {"model": model, "type": type_, "body_length": len(text)}
     if extra:
         context.update(extra)
-    return LLMError(prefix + excerpt, context=_classify(context, text))
+    return LLMError(prefix + _excerpt(text.strip()), context=_classify(context, text))
 
 
 def _media_type(content_type: str | None) -> str:
@@ -500,7 +540,7 @@ class OpenAICompatibleClient:
         OpenAICompatibleClient(...) as client:`` closes the underlying
         connection pool on exit via :meth:`aclose`. Without the context
         manager, call :meth:`aclose` explicitly — an unclosed client leaks
-        its ``httpx.AsyncClient`` pool until GC.
+        its ``httpx2.AsyncClient`` pool until GC.
 
     Args:
         api_key: API key passed to the upstream provider. Required even for
@@ -513,8 +553,10 @@ class OpenAICompatibleClient:
         max_retries: SDK-level retry count for transient failures (429, 5xx,
             connection errors). Defaults to ``2``. Set to ``0`` to make
             errors surface immediately, which is what tests want.
-        http_client: Optional pre-configured ``httpx.AsyncClient``. Useful for
-            tests that need to inject a mock transport. When omitted, the
+        http_client: Optional pre-configured ``httpx2.AsyncClient``, the HTTP
+            library ``openai`` 3.x is built on. An ``httpx.AsyncClient`` still
+            works at runtime while ``openai`` accepts it, but is not in the
+            type (MG-002). Useful for tests that need to inject a mock transport. When omitted, the
             SDK builds its own client, OWNS it, and closes it on
             :meth:`aclose`. An INJECTED client is NOT closed by
             :meth:`aclose` — its lifecycle belongs to the caller. This
@@ -541,7 +583,7 @@ class OpenAICompatibleClient:
         model: str | None = None,
         timeout: float = 60.0,
         max_retries: int = 2,
-        http_client: httpx.AsyncClient | None = None,
+        http_client: httpx2.AsyncClient | None = None,
         max_tokens_param: _MaxTokensParam | None = None,
     ) -> None:
         if max_tokens_param is not None and max_tokens_param not in get_args(_MaxTokensParam):
@@ -563,7 +605,7 @@ class OpenAICompatibleClient:
         self._max_tokens_param = max_tokens_param
         # Ownership discipline mirrors MCPClient: an injected http_client is
         # the caller's to close; only the client built here is closed by
-        # aclose(). (`AsyncOpenAI.close()` closes the underlying httpx client
+        # aclose(). (`AsyncOpenAI.close()` closes the underlying HTTP client
         # unconditionally, so it must only be called on the owned path.)
         self._owns_client = http_client is None
         self._closed = False
@@ -648,7 +690,7 @@ class OpenAICompatibleClient:
             # ValueError) for a surrogate code point in a field
             # `_serialize_message` sends as it is (a user or system message;
             # BR-024 escapes the model-written fields before this step), and
-            # httpx raises it for a non-ASCII API key, and neither is a
+            # httpx2 raises it for a non-ASCII API key, and neither is a
             # provider body (BR-021 D9; BR-022 and BR-024 added no arm).
             raw_response = await self._client.chat.completions.with_raw_response.create(**body)
             # The decode step (`parse()`) decodes the provider's bytes and
@@ -674,7 +716,7 @@ class OpenAICompatibleClient:
                 # decoder (RecursionError). `decode_error` names the exception
                 # class; its text is not parsed (coding_guidelines §3). The
                 # quote is the body's bytes read as UTF-8 with invalid bytes as
-                # U+FFFD, whatever `charset` the Content-Type names: httpx's
+                # U+FFFD, whatever `charset` the Content-Type names: httpx2's
                 # `.text` decodes with that charset and can itself raise (for
                 # example `charset=utf-16` or `charset=hex`; BR-023 round 2).
                 raise _provider_body_error(
@@ -696,15 +738,16 @@ class OpenAICompatibleClient:
             ) from e
         except RateLimitError as e:
             raise LLMError(
-                str(e),
+                _error_text(e)[0],
                 context={"model": model, "type": "RateLimitError"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -732,7 +775,7 @@ class OpenAICompatibleClient:
             whatever the body holds: an SSE-framed body with only
             ``data: [DONE]`` gets this error too. If reading the body fails,
             the adapter raises :class:`LLMError` whose ``context["type"]``
-            is the ``httpx`` exception's class name (for example
+            is the ``httpx2`` exception's class name (for example
             ``"ReadError"``) and ``context["phase"]`` is ``"stream"``. A
             ``text/event-stream`` response is not read ahead. One case is
             not recoverable: a body without SSE fields (plain text, or a
@@ -760,8 +803,10 @@ class OpenAICompatibleClient:
                 fixed prefix (before BR-023 ``context["type"]`` was that
                 class name and the message its text). A context-window
                 overflow is ``"ContextLengthExceeded"`` (see the module
-                docstring); a failure of the ``httpx`` read itself, such as
-                a mid-stream ``ReadTimeout``, is never classified.
+                docstring); a failure of the ``httpx2`` read itself, such as
+                a dropped connection, is never classified. A read timeout
+                mid-stream is ``"APITimeoutError"`` or ``"ReadTimeout"``, depending
+                on the ``openai`` 3.x release.
                 Provider-body errors carry ``context["phase"] == "stream"``.
             UnicodeEncodeError: Not wrapped, as for :meth:`complete`: the
                 request could not be encoded, and nothing was sent.
@@ -787,15 +832,16 @@ class OpenAICompatibleClient:
             ) from e
         except RateLimitError as e:
             raise LLMError(
-                str(e),
+                _error_text(e)[0],
                 context={"model": model, "type": "RateLimitError"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -805,14 +851,14 @@ class OpenAICompatibleClient:
             # looking at its Content-Type, and its SSE decoder silently drops
             # a body that is not SSE, so a plain-text error would look like an
             # empty stream. Read every non-event-stream body first (the openai
-            # iterator then replays it from httpx's cache), so its text is
+            # iterator then replays it from httpx2's cache), so its text is
             # still available if it yields no chunk. `getattr` + `isinstance`
-            # keep a stream object without an httpx `response` (another
+            # keep a stream object without an HTTP `response` (another
             # openai release, a test double) on the unbuffered path.
             response = getattr(stream, "response", None)
-            buffered: httpx.Response | None = None
+            buffered: httpx2.Response | None = None
             media_type = ""
-            if isinstance(response, httpx.Response):
+            if _is_http_response(response):
                 media_type = _media_type(response.headers.get("content-type"))
                 if media_type != _EVENT_STREAM_MEDIA_TYPE:
                     await response.aread()
@@ -870,11 +916,12 @@ class OpenAICompatibleClient:
                 context={"model": model, "type": "APIConnectionError", "phase": "stream"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__, "phase": "stream"},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -1072,7 +1119,7 @@ class OpenAICompatibleClient:
         raw: Any,  # noqa: ANN401 - SDK shape is opaque
         *,
         model: str,
-        response: httpx.Response,
+        response: httpx2.Response,
     ) -> ChatResponse:
         """Map a non-streaming SDK response into our :class:`ChatResponse`.
 
@@ -1138,7 +1185,7 @@ class OpenAICompatibleClient:
                     # Quote and classify the whole body text, as the streamed
                     # twin does (`NonStreamProviderBody`), so a `code`-only
                     # overflow classifies on both. The text is the bytes read
-                    # as UTF-8 with replacement, not httpx's `.text`, which
+                    # as UTF-8 with replacement, not httpx2's `.text`, which
                     # decodes with the `charset` the Content-Type names and can
                     # raise (BR-023 round 2).
                     raise _provider_body_error(
