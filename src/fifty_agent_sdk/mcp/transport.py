@@ -97,8 +97,9 @@ class Exchange:
     Attributes:
         era: What earlier calls learned about the server.
         failed_status: HTTP status that answered the last MCP request, when it
-            was 400 or higher; ``None`` while no answer has come. ``mcp`` 2.x turns such a response into a protocol error
-            that does not carry the status.
+            was 400 or higher; ``None`` while no answer has come. ``mcp``
+            2.x turns such a response into a protocol error that does not carry
+            the status.
     """
 
     era: ServerEra = field(default_factory=ServerEra)

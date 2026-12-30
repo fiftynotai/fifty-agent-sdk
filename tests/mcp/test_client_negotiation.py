@@ -18,6 +18,7 @@ from mcp.server.mcpserver import MCPServer
 
 from fifty_agent_sdk.errors import MCPError
 from fifty_agent_sdk.mcp import MCPClient, MCPClientConfig
+from fifty_agent_sdk.mcp.transport import _is_mcp_request
 
 URL = "http://127.0.0.1:8000/mcp"
 
@@ -193,6 +194,19 @@ async def test_a_timeout_reports_no_status_of_another_message(hangs: str) -> Non
     with pytest.raises(MCPError) as exc:
         await MCPClient(config, client=http).invoke("t", {})
     assert "status_code" not in exc.value.context
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ({"id": 1, "method": "tools/call"}, True),
+        ({"method": "notifications/cancelled"}, False),
+        ({"id": 1, "result": {}}, False),
+    ],
+    ids=["request", "notification", "reply-to-the-server"],
+)
+def test_only_a_request_gets_a_status(message: dict[str, Any], expected: bool) -> None:
+    assert _is_mcp_request(httpx2.Request("POST", URL, json=message)) is expected
 
 
 async def test_content_blocks_keep_the_wire_key_names() -> None:

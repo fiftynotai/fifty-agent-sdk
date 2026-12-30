@@ -142,6 +142,7 @@ def test_the_object_search_does_not_enter_a_broken_object(text: str) -> None:
         "{'path': '/', 'opts': {}}",
         "{path: /, opts: {}}",
         '{path: /data} {"force": true}',
+        '{path} {"force": true}',
         '{ // drop } all\n "opts": {"recursive": true} }',
         '{cmd: a}b, opts: {"recursive": true}}',
     ],

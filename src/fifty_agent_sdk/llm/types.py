@@ -196,7 +196,8 @@ class ChatRequest(BaseModel):
             ``"medium"``, ``"high"`` or ``"xhigh"``. Which levels a model
             accepts is up to the provider. ``None`` (the default) omits it:
             the adapter adds no key, so the request body has the same keys,
-            values and JSON types as in 1.8.0. The STRING ``"none"`` is a
+            values and JSON types as in 1.8.0, apart from the changes
+            2.0.0 makes (see the CHANGELOG). The STRING ``"none"`` is a
             real provider level and IS sent.
             When set, :class:`~fifty_agent_sdk.llm.openai_compat.
             OpenAICompatibleClient` sends it verbatim as a top-level

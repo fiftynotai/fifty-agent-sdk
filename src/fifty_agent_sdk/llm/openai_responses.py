@@ -463,15 +463,20 @@ def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -
 
     That is commentary before a tool call, or everything when the server sent
     no deltas. It follows the streamed text, whatever its place in ``output``.
-    Streamed text is recognised by what it says first and by its index second,
-    because a compatible server can number its deltas differently.
+    Streamed text is recognised by its index, then by what it says, because a
+    compatible server can number its deltas differently.
     """
     texts, _ = _texts(output)
     left = dict(streamed)
     rest = ""
+    own = {n: n for n, text in texts.items() if n in left and text.startswith(left[n])}
     unsent: list[tuple[int, str]] = []
-    for position, text in texts.items():
-        match = next((n for n in (position, *left) if n in left and text.startswith(left[n])), None)
+    # Every message claims its own index before any claims another's.
+    for position in sorted(texts, key=lambda n: n not in own):
+        text = texts[position]
+        match = own.get(position)
+        if match is None:
+            match = next((n for n in left if text.startswith(left[n])), None)
         if match is None:
             unsent.append((position, text))
             continue

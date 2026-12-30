@@ -391,8 +391,13 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
         ([(0, "hello")], [REASONING, _message("hello")], ""),
         ([(0, "b")], [_message("a"), _message("b"), _function_call()], "\n\na"),
         ([(0, "Hello")], [_message("hello")], ""),
+        (
+            [(1, "OK")],
+            [_message("OK, checking.", phase="commentary"), _message("OK"), _function_call()],
+            "\n\nOK, checking.",
+        ),
     ],
-    ids=["cut-short", "other-index", "index-of-another", "other-words"],
+    ids=["cut-short", "other-index", "index-of-another", "other-words", "same-start"],
 )
 async def test_the_last_chunk_adds_only_what_the_deltas_left_out(
     httpx_mock: HTTPXMock, deltas: list[tuple[int, str]], output: list[Any], rest: str

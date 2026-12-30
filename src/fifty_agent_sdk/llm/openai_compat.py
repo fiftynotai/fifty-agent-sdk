@@ -641,8 +641,10 @@ def _is_cut(arguments: str | None, finish_reason: FinishReason) -> bool:
     """Whether the last tool call lost its arguments when the response was cut off.
 
     Empty arguments otherwise mean ``{}``, so the tool would run without them.
+    Other reasons do not count: servers have their own names for a normal end,
+    which all read as ``"error"`` here.
     """
-    return not arguments and finish_reason not in ("stop", "tool_calls")
+    return not arguments and finish_reason in ("length", "content_filter")
 
 
 def _is_json(text: str) -> bool:

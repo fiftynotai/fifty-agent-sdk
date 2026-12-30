@@ -237,10 +237,29 @@ async def test_a_call_cut_before_its_arguments_never_runs(
     assert exc.value.context["type"] == "IncompleteToolCall"
 
 
-async def test_a_call_without_arguments_runs_when_it_is_complete(httpx_mock: HTTPXMock) -> None:
+@pytest.mark.parametrize("reason", ["tool_calls", "stop", "eos", "end_turn"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_call_without_arguments_runs_when_it_is_complete(
+    httpx_mock: HTTPXMock, reason: str, stream: bool
+) -> None:
+    """Some servers end a normal response with a reason of their own."""
     call = _call(index=0, id="a", name="now", arguments="")
-    _serve(httpx_mock, _event(call), _event({}, "tool_calls"), DONE)
-    assert (await _collect())[-1].message.tool_calls == [ToolCall(name="now", args={})]
+    if stream:
+        _serve(httpx_mock, _event(call), _event({}, reason), DONE)
+        response = (await _collect())[-1]
+    else:
+        message = {"role": "assistant", "content": None, **call}
+        choice = {"index": 0, "message": message, "finish_reason": reason}
+        httpx_mock.add_response(json={"id": "c", "choices": [choice], "usage": None})
+        response = await _client().complete(_request())
+    assert response.message.tool_calls == [ToolCall(name="now", args={})]
+
+
+async def test_another_call_without_arguments_is_kept(httpx_mock: HTTPXMock) -> None:
+    fragments = [_call(name="add", arguments='{"x":1}'), _call(name="now", arguments="")]
+    _serve(httpx_mock, *map(_event, fragments), _event({}, "tool_calls"), DONE)
+    calls = (await _collect())[-1].message.tool_calls
+    assert calls == [ToolCall(name="add", args={"x": 1}), ToolCall(name="now", args={})]
 
 
 async def test_a_name_repeated_after_the_arguments_is_not_a_second_call(
