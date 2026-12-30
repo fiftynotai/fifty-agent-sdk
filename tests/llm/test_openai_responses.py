@@ -409,6 +409,39 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
         ([(1, "a"), (2, "a")], [_message("a"), _message("a")], ""),
         ([(1, "OK"), (2, "OK, done.")], [_message("OK"), _message("OK, done.")], ""),
         ([(0, "a"), (1, "b")], [REASONING, _message("a"), REASONING, _message("bc")], "c"),
+        (
+            [(0, "a"), (1, "b"), (2, "a"), (3, "b")],
+            [_message("a"), *(_message(text, phase="final_answer") for text in "bab")],
+            "",
+        ),
+        ([(0, "a"), (1, "b")], [_message("a", phase="final_answer"), _message("bc")], "c"),
+        (
+            [(1, "a"), (2, "b")],
+            [
+                _message("a", phase="commentary"),
+                _message("a", phase="final_answer"),
+                _message("b", phase="final_answer"),
+            ],
+            "",
+        ),
+        (
+            [(1, "a")],
+            [
+                {**_message("", phase="commentary"), "content": None},
+                _message("a", phase="final_answer"),
+            ],
+            "",
+        ),
+        (
+            [(0, "a"), (1, "a")],
+            [_message("a", phase="commentary"), _message("a"), _function_call()],
+            "",
+        ),
+        ([(5, "a")], [_message("ab"), _message("a")], "\n\nab"),
+        ([(5, "a"), (6, "z"), (7, "a")], [_message("a"), _message("a"), _message("y")], "\n\ny"),
+        ([(0, "Hello")], [_message("hello!")], ""),
+        ([(5, "a"), (4, "ab")], [_message("a"), _message("ab")], ""),
+        ([(4, "x"), (5, "a")], [_message("a"), _message("ab"), _message("x")], "\n\na\n\nab"),
     ],
     ids=[
         "cut-short",
@@ -421,6 +454,16 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
         "same-text-shifted",
         "shifted",
         "messages-only",
+        "unmarked-beside-final",
+        "unmarked-cut-short",
+        "commentary-is-not-streamed",
+        "commentary-without-content",
+        "commentary-streamed-anyway",
+        "exact-text-first",
+        "one-not-found",
+        "other-longer-words",
+        "falling-indexes",
+        "out-of-order",
     ],
 )
 async def test_the_last_chunk_adds_only_what_the_deltas_left_out(
@@ -568,6 +611,26 @@ async def test_a_call_cut_by_the_output_limit_never_runs(
         await _call(_client(), _request(), stream=stream)
     assert exc.value.context["type"] == "IncompleteToolCall"
     assert exc.value.context.get("phase") == ("stream" if stream else None)
+
+
+@both
+@pytest.mark.parametrize("arguments", ["", '{"x":1}'])
+async def test_only_the_last_call_can_be_cut(
+    httpx_mock: HTTPXMock, stream: bool, arguments: str
+) -> None:
+    calls = _response(
+        _function_call(arguments=""),
+        _function_call(arguments=arguments),
+        status="incomplete",
+        incomplete_details={"reason": "max_output_tokens"},
+    )
+    _reply(httpx_mock, calls, stream=stream)
+    if not arguments:
+        with pytest.raises(LLMError):
+            await _call(_client(), _request(), stream=stream)
+        return
+    _, response = await _call(_client(), _request(), stream=stream)
+    assert [call.args for call in response.message.tool_calls or []] == [{}, {"x": 1}]
 
 
 @both

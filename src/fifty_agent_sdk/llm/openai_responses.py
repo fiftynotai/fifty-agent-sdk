@@ -446,19 +446,19 @@ def _texts(output: list[Any]) -> tuple[dict[int, str], bool]:
     final = [(n, m) for n, m in messages if getattr(m, "phase", None) == "final_answer"]
     if final and not any(item.type == "function_call" for item in output):
         messages = final
-    refused = False
-    texts: dict[int, str] = {}
-    for position, message in messages:
-        text = ""
-        for part in message.content:
-            if part.type == "refusal":
-                refused = True
-                text += part.refusal
-            elif part.type == "output_text":
-                text += part.text
-        if text:
-            texts[position] = text
-    return texts, refused
+    texts = {n: text for n, m in messages if (text := _text(m))}
+    return texts, any(part.type == "refusal" for _, m in messages for part in m.content)
+
+
+def _text(message: Any) -> str:  # noqa: ANN401 - SDK shape is opaque
+    """The text of one output message, a refusal included."""
+    text = ""
+    for part in message.content:
+        if part.type == "refusal":
+            text += part.refusal
+        elif part.type == "output_text":
+            text += part.text
+    return text
 
 
 def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -> str:
@@ -468,34 +468,40 @@ def _unstreamed(output: list[Any], streamed: dict[int, str], last: int | None) -
     no deltas. It follows the streamed text, whatever its place in ``output``.
     """
     texts, _ = _texts(output)
-    places = _places(texts, streamed)
+    messages = [(n, item) for n, item in enumerate(output) if item.type == "message"]
+    every = {n: _text(item) for n, item in messages if item.content}
+    spoken = {n: t for n, t in every.items() if getattr(output[n], "phase", None) != "commentary"}
+    places = _places(every, spoken, streamed)
     rest = ""
-    if last is not None and texts.get(places[last], "").startswith(streamed[last]):
-        rest = texts[places[last]][len(streamed[last]) :]
+    if last is not None and every.get(places[last], "").startswith(streamed[last]):
+        rest = every[places[last]][len(streamed[last]) :]
     for position, text in texts.items():
         if position not in places.values():
             rest += (_MESSAGE_SEPARATOR if streamed or rest else "") + text
     return rest
 
 
-def _places(texts: dict[int, str], streamed: dict[int, str]) -> dict[int, int]:
+def _places(
+    every: dict[int, str], spoken: dict[int, str], streamed: dict[int, str]
+) -> dict[int, int]:
     """Where each streamed message is in the final output.
 
     That is its own index when every message there starts with what was
     streamed. A compatible server can number its deltas differently; then the
-    messages are found by their text, in the order they were streamed. One
-    that is not found keeps its index, so it is not sent twice. Text alone
-    cannot always tell messages with the same start apart, so with such
-    a server one can still, rarely, be repeated or left out.
+    messages are found by their text among the ``spoken`` ones (all but
+    commentary, which is not streamed), in the order they were streamed. One
+    that is not found keeps its index. Text alone cannot always tell messages
+    apart, so with such a server one can still, rarely, be repeated or left
+    out.
     """
-    if all(texts.get(n, "").startswith(sent) for n, sent in streamed.items()):
+    if all(every.get(n, "").startswith(sent) for n, sent in streamed.items()):
         return {n: n for n in streamed}
     places: dict[int, int] = {}
     after = -1
-    for n, sent in sorted(streamed.items()):
-        later = [p for p in texts if p > after]
-        same = [p for p in later if texts[p] == sent]
-        found = same or [p for p in later if texts[p].startswith(sent)]
+    for n, sent in streamed.items():
+        later = [p for p in spoken if p > after]
+        same = [p for p in later if spoken[p] == sent]
+        found = same or [p for p in later if spoken[p].startswith(sent)]
         places[n] = found[0] if found else n
         after = found[0] if found else after
     return places
