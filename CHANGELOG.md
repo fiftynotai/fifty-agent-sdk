@@ -44,6 +44,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `current_tool_call()` gives a running tool its `ToolCallContext`: `session_id`, `call_id`
   and `tool_name`. The `call_id` is the one on that call's events, also in a batch. (FR-007)
 - The README shows how to interrupt a run, and what the next one knows. (TD-012)
+- `AgentLoop(speak_after=[...])` sends the answer as `SpeechEvent` phrases that are safe to
+  speak. With `ToolMode.NATIVE` and `stream=True`, they go out while the model writes when the
+  request offers no tools (unless `require_tool_before_final` could still reject the answer),
+  or after a step whose tools are all named there and succeeded: the next request then has
+  `tool_choice="none"`. Otherwise they come once the answer is complete. Without
+  `speak_after`, requests and events are unchanged. `SpeechEvent` is in the `AgentEvent`
+  union, so an exhaustive `match` needs a case for it to type-check.
+- `examples/live_speech.py`, an offline spoken conversation that can be interrupted, and
+  `examples/live_speech.md`, what a host has to provide for one.
 
 ### Changed
 - `AgentRunner.run` and `AgentLoop.run` are annotated as returning an `AsyncGenerator`, which

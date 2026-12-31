@@ -195,6 +195,25 @@ class TokenEvent(_EventBase):
     text: str
 
 
+class SpeechEvent(_EventBase):
+    """A phrase of the answer that is safe to speak now.
+
+    Only emitted when :class:`fifty_agent_sdk.loop.AgentLoop` was constructed
+    with ``speak_after``, which also decides how early (see
+    :mod:`fifty_agent_sdk.loop`, "Speech"). Unlike :class:`TokenEvent` text, a
+    phrase is never followed by a tool call. The phrases of a run join to
+    :attr:`FinalEvent.text`, apart from whitespace at its end, unless an
+    :class:`ErrorEvent` comes first.
+
+    Attributes:
+        event_type: Literal discriminator; always ``"speech"``.
+        text: The phrase, exactly as the model wrote it.
+    """
+
+    event_type: Literal["speech"] = "speech"
+    text: str
+
+
 class FinalEvent(_EventBase):
     """The terminal answer for this run.
 
@@ -288,6 +307,7 @@ AgentEvent = Annotated[
     | ObservationEvent
     | ToolFailedEvent
     | TokenEvent
+    | SpeechEvent
     | FinalEvent
     | ErrorEvent,
     Field(discriminator="event_type"),
@@ -306,6 +326,7 @@ __all__ = [
     "ErrorEvent",
     "FinalEvent",
     "ObservationEvent",
+    "SpeechEvent",
     "ThoughtEvent",
     "TokenEvent",
     "ToolFailedEvent",

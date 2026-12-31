@@ -920,19 +920,18 @@ async def test_build_body_declares_tools_when_set(httpx_mock: HTTPXMock) -> None
     assert body["tool_choice"] == "auto"
 
 
-async def test_build_body_tool_choice_override(httpx_mock: HTTPXMock) -> None:
+@pytest.mark.parametrize("choice", ["required", "none"])
+async def test_build_body_tool_choice_override(httpx_mock: HTTPXMock, choice: str) -> None:
     """A caller-supplied `tool_choice` passes through instead of defaulting to auto."""
     httpx_mock.add_response(method="POST", url=ENDPOINT, json=_canonical_response())
     client = _make_client()
     await client.complete(
-        _basic_request(
-            tools=[{"type": "function", "function": {"name": "x"}}], tool_choice="required"
-        )
+        _basic_request(tools=[{"type": "function", "function": {"name": "x"}}], tool_choice=choice)
     )
     raw = httpx_mock.get_request()
     assert raw is not None
     body = json.loads(raw.read())
-    assert body["tool_choice"] == "required"
+    assert body["tool_choice"] == choice
 
 
 async def test_build_body_tool_choice_dict_form_on_wire(httpx_mock: HTTPXMock) -> None:

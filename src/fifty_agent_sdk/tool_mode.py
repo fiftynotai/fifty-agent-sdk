@@ -24,6 +24,9 @@ tool-result role              ``"assistant"``        ``"assistant"``        ``"t
 ``stream=True``               after parsing          after parsing          live
 ============================  =====================  =====================  ==========================
 
+With ``AgentLoop(speak_after=...)``, a streamed NATIVE request can have
+``tool_choice="none"`` instead (see :mod:`fifty_agent_sdk.loop`, "Speech").
+
 Conflict rule
     With an explicit mode, each owned knob the caller ALSO passes is either
     compatible (honoured, e.g. a custom parser wrapper under ``JSON``) or a

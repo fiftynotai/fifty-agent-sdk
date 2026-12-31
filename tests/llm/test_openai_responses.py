@@ -188,6 +188,15 @@ async def test_every_request_field_is_translated(httpx_mock: HTTPXMock) -> None:
     }
 
 
+async def test_a_request_can_offer_tools_and_forbid_calling_them(httpx_mock: HTTPXMock) -> None:
+    _reply(httpx_mock, _response(_message("ok")), stream=False)
+    tools = [{"type": "function", "function": {"name": "t"}}]
+    await _client().complete(_request(tools=tools, tool_choice="none"))
+    [body] = _bodies(httpx_mock)
+    assert body["tool_choice"] == "none"
+    assert body["tools"]
+
+
 @pytest.mark.parametrize(
     ("model", "fields", "expected"),
     [
