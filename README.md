@@ -127,7 +127,7 @@ how the model calls tools, set with one value: `AgentLoop(tool_mode=ToolMode.JSO
 
 | | `JSON` | `PROSE` | `NATIVE` |
 |---|---|---|---|
-| tools declared via `tools` param | no | no | yes, `tool_choice="auto"` |
+| tools declared via `tools` param | no | no | yes, `tool_choice="auto"` (`"none"` after a [`speak_after`](#speaking-an-answer) step when streaming) |
 | prompt tool block | rendered | rendered | suppressed |
 | text parser | `JsonModeParser` | `ProseModeParser` | final-only: text without `tool_calls` is the answer |
 | output format | `JSON_MODE_OUTPUT_FORMAT` | `PROSE_MODE_OUTPUT_FORMAT` | none (plain-text final) |
@@ -269,6 +269,18 @@ with `AgentLoop(stream=True)` the answer also arrives as `TokenEvent`s. under `T
 
 openai can send a model's refusal in a field of its own, `refusal`. both clients pass it on as the answer's text with `finish_reason="content_filter"` (`"length"` when it was cut off), so under `ToolMode.NATIVE` the run ends with the refusal. under `JSON` and `PROSE` a refusal is not the envelope the parser expects: it takes the parser retry (on by default), and if that fails too, the run ends with a `ParserError` event and the error fallback answer.
 
+### speaking an answer
+
+a `TokenEvent` can turn out to be text before a tool call, so it is not safe to speak. with `speak_after` set, the answer also arrives as `SpeechEvent`s: whole phrases, and only text that is certain to be the answer.
+
+```python
+loop = AgentLoop(..., stream=True, tool_mode=ToolMode.NATIVE, speak_after=["set_light"])
+```
+
+name the tools after which the model should answer. once a step has called only such tools and all of them succeeded, the next request does not allow tool calls (`tool_choice="none"`), so its phrases go out while the model is still writing. a request that offers no tools is spoken early too, unless `require_tool_before_final` could still reject the answer. both need `ToolMode.NATIVE` and `stream=True`. in every other case the phrases come together once the answer is complete: a direct answer while tools are on offer, an answer after a tool that failed or is not named, json and prose modes, and `stream=False`.
+
+[`examples/live_speech.py`](examples/live_speech.py) is a spoken conversation that can be interrupted, on fakes and without a network. [`examples/live_speech.md`](examples/live_speech.md) lists what a host has to provide.
+
 ### interrupting a run
 
 to stop a run, cancel the task that reads its events. if that task is waiting for the next event, the model's stream is closed, a waiting tool is cancelled, and the sdk leaves no task behind. a tool that was cancelled may already have acted.
@@ -321,7 +333,7 @@ if history and history[-1].role == "user":  # no answer was saved
     await runner.state.append("s1", ChatMessage(role="assistant", content=note))
 ```
 
-let the tool do the noting, not your event loop: when the model calls several tools at once, their results arrive as events only after all of them have ended. an answer that was read to its end is saved whole, even if the user heard only half of it; say so in the next user message, or append a note as above if your model's chat template takes two assistant messages in a row.
+let the tool do the noting, not your event loop: when the model calls several tools at once, their results arrive as events only after all of them have ended. an answer that was read to its end is saved whole, even if the user heard only half of it. say so in the next user message, or replace it: `truncate_after` drops the last message and `append` saves the half that was heard, as `examples/live_speech.py` does.
 
 ### safety
 

@@ -312,6 +312,32 @@ Streaming semantics
     A final answer's tokens join to ``FinalEvent.text``. The legacy
     ``SafetyConfig(native_tools_enabled=True)`` does not stream; use
     ``tool_mode=ToolMode.NATIVE``.
+
+Speech
+    With ``speak_after`` set, the answer also comes as
+    :class:`fifty_agent_sdk.streaming.SpeechEvent` phrases. Only text that is
+    certain to be the answer is sent, so a phrase is never followed by a tool
+    call.
+
+    Under ``ToolMode.NATIVE`` with ``stream=True``, phrases go out while the
+    model is still writing in two cases:
+
+    * The step before ran only tools named in ``speak_after``, and all of them
+      succeeded. The next request then has ``tool_choice="none"``, which tells
+      the model not to call another tool, so name only tools after which it
+      should answer.
+    * The request offers no tools, and
+      ``SafetyConfig.require_tool_before_final`` cannot still reject the
+      answer.
+
+    In every other case the phrases come once the answer is complete, right
+    before the ``FinalEvent``. That is so for a direct answer while tools are
+    offered, after a tool that failed, was denied or is not named, in the
+    other tool modes, and without ``stream=True``.
+
+    If the provider returns tool calls although a phrase of that reply was
+    sent, they are not run, and the warning ``native_tool_calls_ignored`` is
+    logged. The text after an ``ErrorEvent`` is not sent as speech.
 """
 
 from __future__ import annotations
@@ -320,7 +346,7 @@ import asyncio
 import enum
 import re
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -331,6 +357,7 @@ import structlog
 from pydantic import ValidationError
 
 from fifty_agent_sdk._model_json import dumps_for_model, escape_for_log, escape_surrogates
+from fifty_agent_sdk._phrases import Phrases
 from fifty_agent_sdk.errors import (
     AgentSdkError,
     LLMError,
@@ -369,6 +396,7 @@ from fifty_agent_sdk.streaming import (
     ErrorEvent,
     FinalEvent,
     ObservationEvent,
+    SpeechEvent,
     ThoughtEvent,
     TokenEvent,
     ToolFailedEvent,
@@ -423,6 +451,7 @@ _AgentEventT = TypeVar(
     ObservationEvent,
     ToolFailedEvent,
     TokenEvent,
+    SpeechEvent,
     FinalEvent,
     ErrorEvent,
 )
@@ -948,13 +977,21 @@ class AgentLoop:
             scope paragraphs do not apply to this statement: they describe
             changes since 1.10.1, which 1.11.0 already has (see "Skills
             (FR-004)").
+        speak_after: The names of the tools after which the model should
+            answer. When set, the answer also comes as
+            :class:`~fifty_agent_sdk.streaming.SpeechEvent` phrases, early
+            where that is safe (see the module docstring, "Speech"). An empty
+            collection turns the phrases on without naming a tool. A name that
+            is not a tool has no effect. With ``None`` (the default) there are
+            no ``SpeechEvent`` and no change to any request.
 
     Raises:
         TypeError: When both ``parser`` and ``tool_mode`` are omitted; when
             ``interventions`` is neither ``None`` nor an
             :class:`~fifty_agent_sdk.interventions.Interventions` (for example
             a :class:`Hooks` passed by mistake); when ``skills`` is neither
-            ``None`` nor a :class:`~fifty_agent_sdk.skills.SkillSet`.
+            ``None`` nor a :class:`~fifty_agent_sdk.skills.SkillSet`; when
+            ``speak_after`` is a string or holds anything but strings.
         ValueError: When ``reasoning_effort`` is neither ``None`` nor a
             lowercase token; when ``temperature`` is neither ``None`` nor a
             number in ``[0.0, 2.0]`` (``bool`` and numeric strings are
@@ -989,6 +1026,7 @@ class AgentLoop:
         reasoning_effort: str | None = None,
         temperature: float | None | _Unset = _UNSET,
         skills: SkillSet | None = None,
+        speak_after: Collection[str] | None = None,
     ) -> None:
         # FR-002: validate the request options first, before the tool-mode
         # resolver, so a bad value fails cheaply at construction and never as
@@ -1002,6 +1040,9 @@ class AgentLoop:
                 "interventions must be an Interventions instance or None; "
                 f"got {type(interventions).__name__}"
             )
+        spoken_after = None if speak_after is None else tuple(speak_after)
+        if isinstance(speak_after, str) or not all(isinstance(n, str) for n in spoken_after or ()):
+            raise TypeError("speak_after must be a collection of tool names or None")
         # FR-004: the skills checks run here, before the tool-mode resolver,
         # so a bad value fails cheaply at construction.
         active_skills = _resolve_skills(skills, prompts=prompts, registry=registry)
@@ -1036,6 +1077,7 @@ class AgentLoop:
         self._model = model
         self._stream = stream
         self._live_tokens = stream and resolved.mode is ToolMode.NATIVE
+        self._speak_after = None if spoken_after is None else frozenset(spoken_after)
         self._tool_message_role: Literal["tool", "user", "assistant"] = resolved.tool_message_role
         self._hooks = hooks
         # FR-003: resolved once, at construction (coding_guidelines §8b); run()
@@ -1164,7 +1206,18 @@ class AgentLoop:
                 tool_name, dict(args), timeout=self._safety.tool_timeout_seconds
             )
 
-    def _build_request(self, messages: list[ChatMessage]) -> ChatRequest:
+    def _must_answer_after(self, names: Sequence[str], results: Sequence[object]) -> bool:
+        """Whether ``speak_after`` makes the model answer after these calls."""
+        return (
+            self._speak_after is not None
+            and self._live_tokens
+            and self._speak_after.issuperset(names)
+            and all(isinstance(r, ToolResult) and not r.is_error for r in results)
+        )
+
+    def _build_request(
+        self, messages: list[ChatMessage], *, must_answer: bool = False
+    ) -> ChatRequest:
         """Wrap the working message list in a :class:`ChatRequest` for this loop's model.
 
         When native tools are declared (``ToolMode.NATIVE``, or
@@ -1172,7 +1225,7 @@ class AgentLoop:
         request carries the registry's tools (plus the skills load tool,
         last, when ``skills`` is set; :meth:`_tool_snapshot`) as the OpenAI
         ``tools`` param (built via :func:`_render_openai_tools`) plus
-        ``tool_choice="auto"``.
+        ``tool_choice="auto"``, or ``"none"`` when ``must_answer`` is set.
         Otherwise the request is ``ChatRequest(messages=..., model=...)``
         plus the request options described below.
 
@@ -1202,7 +1255,7 @@ class AgentLoop:
                 messages=list(messages),
                 model=self._model,
                 tools=tools,
-                tool_choice="auto",
+                tool_choice="none" if must_answer else "auto",
                 **self._request_options,
             )
         return ChatRequest(messages=list(messages), model=self._model, **self._request_options)
@@ -1272,6 +1325,7 @@ class AgentLoop:
         # reconsideration the next `final` is accepted at the loop layer.
         tool_invoked_this_run = False
         tool_final_forced = False
+        must_answer = False  # set by a step that `speak_after` covers
 
         iteration = 0
         while iteration < self._safety.max_iterations:
@@ -1297,8 +1351,10 @@ class AgentLoop:
             native_turn: bool = False
             while True:
                 # ----- 1. Build request and call LLM ------------------------
-                request = self._build_request(working)
+                request = self._build_request(working, must_answer=must_answer)
                 started = False
+                phrases = Phrases()
+                spoken = False
                 try:
                     llm_t0 = time.perf_counter()
                     if self._stream:
@@ -1311,6 +1367,9 @@ class AgentLoop:
                             self._safety.require_tool_before_final
                             and not tool_invoked_this_run
                             and not tool_final_forced
+                        )
+                        speak = self._speak_after is not None and (
+                            must_answer or request.tools is None
                         )
                         reply = _StreamedReply()
                         held = ""
@@ -1326,6 +1385,9 @@ class AgentLoop:
                                 started = True
                                 consumer_t0 = time.perf_counter()
                                 yield self._make_event(TokenEvent, sequence_box, text=held)
+                                for phrase in phrases.feed(held) if speak else ():
+                                    spoken = True
+                                    yield self._make_event(SpeechEvent, sequence_box, text=phrase)
                                 # The consumer's own time is not the LLM's.
                                 llm_t0 += time.perf_counter() - consumer_t0
                                 held = ""
@@ -1394,7 +1456,10 @@ class AgentLoop:
                 # return.
                 # FR-001 D9: the precedence is mode-gated. Legacy and NATIVE
                 # keep it; an explicit JSON/PROSE loop turns it off (below).
-                if self._native_precedence and response.message.tool_calls:
+                # Text that was sent as speech is the answer, so calls that come
+                # with it anyway are not run.
+                run_calls = self._native_precedence and not spoken
+                if run_calls and response.message.tool_calls:
                     try:
                         parsed = self._native_parser.parse(response)
                     except ParserError as exc:
@@ -1423,14 +1488,15 @@ class AgentLoop:
                     # Native parse does not retry — leave the inner loop and
                     # continue with the unchanged branching logic below.
                     break
-                if not self._native_precedence and response.message.tool_calls:
+                if not run_calls and response.message.tool_calls:
                     # FR-001 D9: an explicit JSON/PROSE loop never declared
                     # tools, so structured tool_calls are unrequested. Running
                     # them would put a native assistant turn before a
                     # role="assistant"/"user" result — the mirror image of the
                     # half-native 400. Ignore them and parse the text instead.
                     # Log the count only, never content (§10). Unreachable on
-                    # the legacy path, where `_native_precedence` is True.
+                    # the legacy path, where `_native_precedence` is True and
+                    # nothing is spoken early. NATIVE gets here after speech.
                     _log.warning(
                         "native_tool_calls_ignored",
                         count=len(response.message.tool_calls),
@@ -1577,6 +1643,9 @@ class AgentLoop:
                         deltas = [parsed.content] if parsed.content else []
                     for delta in deltas:
                         yield self._make_event(TokenEvent, sequence_box, text=delta)
+                if self._speak_after is not None:
+                    for phrase in phrases.finish(parsed.content):
+                        yield self._make_event(SpeechEvent, sequence_box, text=phrase)
                 yield self._make_event(
                     FinalEvent,
                     sequence_box,
@@ -1742,6 +1811,7 @@ class AgentLoop:
                     ],
                     return_exceptions=True,
                 )
+                must_answer = self._must_answer_after([tc.name for tc in calls], raw_results)
 
                 # Per-call classification loop, in CALL order (NOT completion
                 # order — zip preserves the call index, so observations are
@@ -2025,6 +2095,7 @@ class AgentLoop:
             # is now grounded (from the loop's structural view) and must NOT
             # trigger the force-reconsider guard.
             tool_invoked_this_run = True
+            must_answer = False
 
             # ----- 4. Invoke tool ------------------------------------------
             yield self._make_event(
@@ -2111,6 +2182,8 @@ class AgentLoop:
                     )
                 )
                 continue
+
+            must_answer = self._must_answer_after([tool_name], [tool_result])
 
             # ----- 5. Classify ToolResult ----------------------------------
             # FR-003 D2 (G1): `after_tool` runs only on these two arms, where a
