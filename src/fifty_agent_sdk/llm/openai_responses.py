@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Iterable
+from operator import itemgetter
 from types import SimpleNamespace
 from typing import Any
 
@@ -166,11 +167,11 @@ class OpenAIResponsesClient(_OpenAIClient):
         """Stream a response as incremental chunks.
 
         The last chunk carries the finish reason, the usage and the complete
-        ``message.tool_calls``. Text the model marks as commentary is not
-        streamed; if the turn ends in tool calls it comes with the last chunk,
-        after any text that was. Text the server sent no deltas for comes there
-        too, but is left out if the server's numbering of its deltas does not
-        match its messages.
+        ``message.tool_calls``. Text the server announces as commentary is not
+        streamed; it comes with the last chunk, after any text that was, unless
+        :meth:`complete` would leave it out. Text the server sent no deltas for
+        comes there too, but is left out if the numbers on the server's deltas
+        do not match its messages either.
 
         Args:
             request: The chat request.
@@ -190,14 +191,18 @@ class OpenAIResponsesClient(_OpenAIClient):
             raise _api_error(e, model=model) from e
 
         streamed: dict[int, str] = {}
-        speaking: int | None = None
+        speaking = 0
+        new_message = False
         commentary: set[int] = set()
         held: dict[int, str] = {}
+        sent = ""
         items: list[tuple[int, Any]] = []
         try:
             async for event in _events(stream, model=model):
                 kind = getattr(event, "type", None)
                 if kind == "response.output_item.added":
+                    new_message = True
+                    commentary.discard(event.output_index)
                     if getattr(event.item, "phase", None) == "commentary":
                         commentary.add(event.output_index)
                 elif kind == "response.output_item.done":
@@ -205,24 +210,32 @@ class OpenAIResponsesClient(_OpenAIClient):
                 elif kind in ("response.output_text.delta", "response.refusal.delta"):
                     if not event.delta:
                         continue
+                    sent += event.delta
                     if event.output_index in commentary:
-                        held[event.output_index] = held.get(event.output_index, "") + event.delta
+                        before = held.get(event.output_index, "")
+                        if before and new_message:
+                            before += _MESSAGE_SEPARATOR
+                        held[event.output_index] = before + event.delta
+                        new_message = False
                         continue
                     text = event.delta
-                    if speaking not in (None, event.output_index):
+                    if streamed and (new_message or speaking != event.output_index):
                         text = _MESSAGE_SEPARATOR + text
                     speaking = event.output_index
+                    new_message = False
                     streamed[event.output_index] = (
                         streamed.get(event.output_index, "") + event.delta
                     )
                     yield _chunk(text)
                 elif kind in ("response.completed", "response.incomplete", "response.failed"):
+                    if all(isinstance(n, int) for n, _ in items):
+                        items.sort(key=itemgetter(0))
                     listed = [item for _, item in items]
                     final = self._map_response(
                         event.response, model=model, items=listed, phase="stream"
                     )
                     rest = _unstreamed(
-                        event.response.output or listed, dict(items), streamed, speaking, held
+                        event.response.output or listed, items, streamed, speaking, held, sent
                     )
                     yield final.model_copy(
                         update={"message": final.message.model_copy(update={"content": rest})}
@@ -476,32 +489,46 @@ def _drops_commentary(output: list[Any]) -> bool:
 
 def _unstreamed(
     output: list[Any],
-    done: dict[int, Any],
+    done: list[tuple[int, Any]],
     streamed: dict[int, str],
-    last: int | None,
+    last: int,
     held: dict[int, str],
+    sent: str,
 ) -> str:
     """The text to send with the last chunk, after what was streamed.
 
-    That is everything when nothing was streamed. Otherwise it is the end of
-    the ``last`` message and every message that was not streamed, read from
-    the items reported ``done`` (from ``output`` when none were). A compatible
-    server can number its deltas differently from those. When the texts show
-    that it does, only the commentary that was ``held`` back is sent.
+    ``sent`` is the text of every delta in the order it came, and ``held`` the
+    commentary among it that was not passed on. When the deltas gave all the
+    text of ``output``, only that commentary is left. Otherwise it is the end
+    of the ``last`` message and every message that was not streamed. A message
+    is found by the number its ``done`` event had, or else by its place in
+    ``output``; if the streamed text fits neither, it is not known what is
+    missing, and only the commentary is sent, or what was held back as such
+    but is in fact the final answer.
     """
     final_only = _drops_commentary(output)
-    everything = dict(enumerate(output))
-    if last is None:
-        return _MESSAGE_SEPARATOR.join(_texts(everything, final_only=final_only)[0].values())
-    items = done or everything
-    whole, _ = _texts(items, final_only=final_only)
-    whole |= _texts({n: items[n] for n in streamed if n in items}, final_only=False)[0]
+    texts, _ = _texts(dict(enumerate(output)), final_only=final_only)
+    if not streamed:
+        return _MESSAGE_SEPARATOR.join(texts.values())
     unsent = {} if final_only else held
     rest = ""
-    if all(whole.get(n, "").startswith(sent) for n, sent in (unsent | streamed).items()):
-        rest = whole[last][len(streamed[last]) :]
-        unsent = {n: text for n, text in whole.items() if n not in streamed}
-    return rest + "".join(_MESSAGE_SEPARATOR + unsent[n] for n in sorted(unsent))
+    if "".join(texts.values()) != ("".join(streamed.values()) if final_only else sent):
+        places = [n for n, item in enumerate(output) if item.type == "message"]
+        numbers = [n for n, item in done if getattr(item, "type", None) == "message"]
+        for numbering in (numbers, places):
+            if len(set(numbering)) != len(places) or not held.keys() <= set(numbering):
+                continue
+            items = dict(zip(numbering, (output[n] for n in places), strict=True))
+            whole, _ = _texts(items, final_only=final_only)
+            whole |= _texts({n: items[n] for n in streamed if n in items}, final_only=False)[0]
+            if all(whole.get(n, "").startswith(t) for n, t in (unsent | streamed).items()):
+                rest = whole[last][len(streamed[last]) :]
+                unsent = {n: whole[n] for n in items if n in whole and n not in streamed}
+                break
+        else:
+            if final_only:
+                unsent = {n: text for n, text in held.items() if text in texts.values()}
+    return rest + "".join(_MESSAGE_SEPARATOR + text for text in unsent.values())
 
 
 def _incomplete_reason(raw: Any) -> FinishReason:  # noqa: ANN401 - SDK shape is opaque

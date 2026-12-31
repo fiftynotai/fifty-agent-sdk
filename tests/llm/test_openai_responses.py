@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import itertools
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from typing import Any
 
@@ -435,6 +437,13 @@ UNREADABLE = {**COMMENTARY, "content": [{"type": "output_text"}]}
             "\n\nb\n\nc",
         ),
         ([(0, "a"), (0, "b")], [(0, _message("a")), (1, _message("b"))], [_message("a")], ""),
+        (
+            [(0, "a")],
+            [(0, _message("a")), (0, _message("ab"))],
+            [_message("a"), _message("ab")],
+            "\n\nab",
+        ),
+        ([(0, "OK, checking."), (5, "O")], [], [COMMENTARY, FINAL], ""),
     ],
     ids=[
         "cut-short",
@@ -455,6 +464,8 @@ UNREADABLE = {**COMMENTARY, "content": [{"type": "output_text"}]}
         "commentary-other-index",
         "in-order",
         "one-index-for-all",
+        "one-index-for-all-items",
+        "commentary-dropped-other-index",
     ],
 )
 async def test_the_last_chunk_adds_only_what_was_not_streamed(
@@ -486,6 +497,127 @@ async def test_a_finished_item_needs_no_index(httpx_mock: HTTPXMock) -> None:
     )
     httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
+
+
+# Each entry is one way a compatible server departs from OpenAI's events: the kind of
+# event it changes, and how. The stream must still give the text ``complete()`` gives.
+Change = Callable[[dict[str, Any]], Any]
+
+
+def _without(key: str) -> Change:
+    return lambda event: event.pop(key)
+
+
+def _index(number: Callable[[int], int]) -> Change:
+    return lambda event: event.update(output_index=number(event["output_index"]))
+
+
+def _item(change: Callable[[dict[str, Any]], Any]) -> Change:
+    return lambda event: event.update(item=change(event["item"]))
+
+
+NUMBERING = {
+    "no-index": _without("output_index"),
+    "one-index": _index(lambda _: 0),
+    "later-index": _index(lambda n: n + 1),
+    "earlier-index": _index(lambda n: n - 1),
+}
+ITEMS = {
+    **NUMBERING,
+    "no-item": _without("item"),
+    "null-item": _item(lambda _: None),
+    "empty-item": _item(lambda _: {}),
+    "no-phase": _item(lambda i: {k: v for k, v in i.items() if k != "phase"}),
+    "no-content": _item(lambda i: {k: v for k, v in i.items() if k != "content"}),
+    "null-content": _item(lambda i: {**i, "content": None}),
+    "empty-content": _item(lambda i: {**i, "content": []}),
+}
+DEPARTURES: dict[str, tuple[str, Change | None]] = {
+    "none": ("", None),
+    **{f"every-{name}": ("output_", change) for name, change in NUMBERING.items()},
+    **{f"delta-{name}": (".delta", change) for name, change in NUMBERING.items()},
+    **{f"added-{name}": ("item.added", change) for name, change in ITEMS.items()},
+    **{f"done-{name}": ("item.done", change) for name, change in ITEMS.items()},
+    "no-added": ("item.added", None),
+    "no-done": ("item.done", None),
+    "done-calls-only": ("item.done", lambda e: e.clear() if e["item"]["type"] == "message" else 0),
+    "output-empty": ("completed", lambda e: e["response"].update(output=[])),
+    "output-messages-only": (
+        "completed",
+        lambda e: e["response"].update(
+            output=[i for i in e["response"]["output"] if i["type"] != "reasoning"]
+        ),
+    ),
+}
+NOTE = _message("Let me check.", phase="commentary")
+ANSWER = _message("Done.", phase="final_answer")
+OUTPUTS = {
+    "text": [_message("One.")],
+    "reasoning": [REASONING, _message("One.")],
+    "two": [REASONING, _message("One."), _message("Two.")],
+    "call-between": [_message("One."), _function_call(), _message("Two.")],
+    "note-and-answer": [REASONING, NOTE, ANSWER],
+    "note-first": [NOTE, ANSWER],
+    "note-between": [ANSWER, NOTE, _message("More.", phase="final_answer")],
+    "note-with-two-answers": [NOTE, ANSWER, _message("More.", phase="final_answer")],
+    "same-words": [_message("Done.", phase="commentary"), ANSWER],
+    "note-and-call": [REASONING, NOTE, _function_call()],
+    "two-notes-and-call": [
+        NOTE,
+        _message("Found it.", phase="commentary"),
+        _message("Done."),
+        _function_call(),
+    ],
+    "all": [NOTE, REASONING, ANSWER, _function_call()],
+    "two-answers": [ANSWER, _message("More.", phase="final_answer")],
+}
+
+
+def _departing(output: list[Any], departure: str, deltas: str) -> bytes:
+    """The events for ``output``, all changed as the departure says; text split in two."""
+    events: list[dict[str, Any]] = []
+    messages = [n for n, item in enumerate(output) if item["type"] == "message"]
+    for n, item in enumerate(output):
+        events.append({"type": "response.output_item.added", "output_index": n, "item": item})
+        text = item["content"][0]["text"] if n in messages else ""
+        pieces = [text[:2], text[2:]]
+        if deltas == "none" or (deltas == "none for the first" and n == messages[0]):
+            pieces = []
+        elif deltas == "cut short" and n == messages[-1]:
+            pieces = pieces[:1]
+        kinds = {"type": "response.output_text.delta", "output_index": n}
+        events += [{**kinds, "delta": piece} for piece in pieces if piece]
+        events.append({"type": "response.output_item.done", "output_index": n, "item": item})
+    events.append({"type": "response.completed", "response": _response(*output)})
+    events = copy.deepcopy(events)
+    kind, change = DEPARTURES[departure]
+    for event in events:
+        if kind and kind in event["type"]:
+            event.clear() if change is None else change(event)
+    return _sse(*filter(None, events))
+
+
+@pytest.mark.parametrize("departure", DEPARTURES)
+async def test_one_departure_never_repeats_or_loses_text(
+    httpx_mock: HTTPXMock, departure: str
+) -> None:
+    misnumbered = departure.startswith(("delta-", "every-"))
+    # Unsent text cannot be placed by a wrong number: that takes two departures.
+    kinds = ["all"] if misnumbered else ["all", "cut short", "none for the first", "none"]
+    for (name, output), deltas in itertools.product(OUTPUTS.items(), kinds):
+        content = _departing(output, departure, deltas)
+        httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=content)
+        httpx_mock.add_response(json=_response(*output))
+        streamed, last = await _call(_client(), _request(), stream=True)
+        text, complete = await _call(_client(), _request(), stream=False)
+        got, expected = streamed.split("\n\n"), text.split("\n\n")
+        if misnumbered or departure.startswith(("added-", "no-added")):
+            # Commentary can only be held back when the server says that it is.
+            notes = [i["content"][0]["text"] for i in output if i.get("phase") == "commentary"]
+            if len(got) > len(expected) and notes and notes[0] in got:
+                got.remove(notes[0])
+        assert sorted(got) == sorted(expected), (name, deltas)
+        assert last.message.tool_calls == complete.message.tool_calls
 
 
 async def test_commentary_the_server_does_not_announce_is_sent_once(httpx_mock: HTTPXMock) -> None:
