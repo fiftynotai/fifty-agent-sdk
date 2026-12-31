@@ -499,6 +499,20 @@ async def test_a_finished_item_needs_no_index(httpx_mock: HTTPXMock) -> None:
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
 
 
+@pytest.mark.parametrize("index", [{}, {"output_index": None}])
+async def test_unannounced_text_without_an_index_is_streamed(
+    httpx_mock: HTTPXMock, index: dict[str, None]
+) -> None:
+    body = _sse(
+        {"type": "response.output_text.delta", "delta": "hel", **index},
+        {"type": "response.output_text.delta", "delta": "lo", **index},
+        {"type": "response.completed", "response": _response(_message("hello"))},
+    )
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
+    chunks = [chunk.message.content async for chunk in _client().stream(_request())]
+    assert chunks == ["hel", "lo", ""]
+
+
 # Each entry is one way a compatible server departs from OpenAI's events.
 Events = list[dict[str, Any]]
 Departure = Callable[[Events], Events]

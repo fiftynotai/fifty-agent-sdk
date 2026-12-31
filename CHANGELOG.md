@@ -52,7 +52,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   call fails. Measured with `mcp` 2.4.1: 1 request on a server speaking protocol 2026-07-28
   and 5 on an older stateful one; 6 before. (MG-001)
 - `max_tokens` is sent as `max_completion_tokens` for every GPT model from GPT-5 to GPT-19,
-  not only GPT-5. The default temperature of `0.0` is left out for GPT-6 and later, which may
+  not only GPT-5. The default temperature of `0.0` is left out for GPT-6 to GPT-19, which may
   not take one; a temperature you set is always sent. (BR-036)
 - A stream that ends without a finish reason and without an error, or in the middle of a
   tool call, no longer passes for a complete one. (BR-034, FR-006)
@@ -64,7 +64,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ProseModeParser` took time cubic in a run of blank text after `Thought:` (about 4 s for
   1,000 spaces) and stalled the event loop. It is linear now. (BR-029)
 - `JsonModeParser` rejected a fenced or text-prefixed envelope whose answer held a code
-  fence. (BR-033)
+  fence, and `ProseModeParser` a fenced `Action Input` whose argument held one. (BR-033)
 - MCP discovery read only the first page of `tools/list`. It reads every page, and raises
   `MCPError` for a server that repeats a cursor or sends more than 1,000 pages. (BR-030)
 - MCP tool schemas using `#/definitions/...` references reached the provider with the

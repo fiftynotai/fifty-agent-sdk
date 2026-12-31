@@ -166,13 +166,13 @@ class ChatRequest(BaseModel):
             ``0.0`` (NOT ``None``) so existing callers' wire behavior is
             unchanged: the key is sent unless explicitly set to ``None``.
             One exception (BR-036): when the caller did not set it,
-            ``OpenAICompatibleClient`` leaves the key out for GPT-6 and later
-            models, and ``OpenAIResponsesClient`` for every OpenAI reasoning
-            model, because they may reject it.
+            ``OpenAICompatibleClient`` leaves the key out for GPT-6 to GPT-19
+            models, and ``OpenAIResponsesClient`` for GPT-5 to GPT-19,
+            ``o1``, ``o3`` and ``o4`` models, because they may reject it.
         max_tokens: Optional cap on completion tokens. Must be ``>= 1`` if set.
             :class:`~fifty_agent_sdk.llm.openai_compat.OpenAICompatibleClient`
-            sends it as ``max_completion_tokens`` for models that reject
-            ``max_tokens`` (see its ``max_tokens_param`` option).
+            sends it as ``max_completion_tokens`` for GPT-5 to GPT-19,
+            ``o1``, ``o3`` and ``o4`` models (see its ``max_tokens_param`` option).
         response_format: Optional provider-format hint. Common values are
             ``{"type": "json_object"}`` or ``{"type": "text"}``. Adapters
             pass this through verbatim where supported.

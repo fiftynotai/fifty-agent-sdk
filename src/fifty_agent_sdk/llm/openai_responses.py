@@ -83,6 +83,7 @@ class OpenAIResponsesClient(_OpenAIClient):
     tokens too), ``reasoning_effort`` as ``reasoning.effort``,
     ``response_format`` as ``text.format``. The ``0.0`` that ``temperature``
     defaults to is not sent to a reasoning model; a value the caller sets is.
+    A reasoning model is one named GPT-5 to GPT-19, ``o1``, ``o3`` or ``o4``.
 
     Close it with :meth:`aclose` or ``async with``.
 
