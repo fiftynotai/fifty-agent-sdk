@@ -19,7 +19,7 @@ import asyncio
 import inspect
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 import structlog
 
@@ -448,8 +448,8 @@ async def test_mcp_transport_error_still_raises() -> None:
     registry.
     """
 
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     client = MCPClient(MCPClientConfig(base_url=MCP_URL), client=http_client)
@@ -471,7 +471,7 @@ async def test_mcp_transport_error_still_raises() -> None:
 async def test_mcp_transport_error_still_raises_with_error_hook_configured() -> None:
     """The BR-005 fatal guardrail holds with a BR-010 screen wired in.
 
-    Same ``httpx.ConnectError`` scenario as the test above, but the client is
+    Same ``httpx2.ConnectError`` scenario as the test above, but the client is
     constructed with ``on_tool_error=``. The failure must STILL raise
     :class:`MCPError` through BOTH the adapter and the registry, and the screen
     must never be called: the hook is applied strictly inside ``invoke``'s
@@ -485,8 +485,8 @@ async def test_mcp_transport_error_still_raises_with_error_hook_configured() -> 
         calls.append((message, content))
         return "should never be used"
 
-    def boom(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("nope")
+    def boom(_request: httpx2.Request) -> httpx2.Response:
+        raise httpx2.ConnectError("nope")
 
     http_client, _ = make_strict_http_client(boom)
     client = MCPClient(

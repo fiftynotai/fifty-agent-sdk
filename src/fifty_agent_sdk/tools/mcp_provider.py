@@ -92,7 +92,8 @@ def _to_tool_schema(input_schema: dict[str, Any]) -> ToolSchema:
     logs a WARNING — the resulting tool will reject any args via Pydantic
     validation downstream, which is the desired defensive behavior.
 
-    ``$defs`` handling: local ``#/$defs/...`` references inside
+    ``$defs`` handling: local ``#/$defs/...`` references, and the older
+    ``#/definitions/...`` form (BR-030), inside
     ``properties`` are INLINED via
     :func:`fifty_agent_sdk.tools._schema_refs.inline_local_refs` before the
     ``$defs`` block is discarded — :class:`ToolSchema` is ``extra="forbid"``
@@ -120,11 +121,16 @@ def _to_tool_schema(input_schema: dict[str, Any]) -> ToolSchema:
         )
     defs_raw = input_schema.get("$defs", {})
     defs: dict[str, Any] = dict(defs_raw) if isinstance(defs_raw, dict) else {}
+    definitions = input_schema.get("definitions")
     properties_raw = input_schema.get("properties", {})
     required_raw = input_schema.get("required", [])
     try:
         properties: dict[str, Any] = (
-            inline_local_refs(properties_raw, defs) if isinstance(properties_raw, dict) else {}
+            inline_local_refs(
+                properties_raw, defs, definitions if isinstance(definitions, dict) else None
+            )
+            if isinstance(properties_raw, dict)
+            else {}
         )
     except ValueError as exc:
         # Untrusted server data takes the defensive fallback rather than

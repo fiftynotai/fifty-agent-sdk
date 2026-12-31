@@ -16,11 +16,14 @@ Consumes the JSON envelope shape locked in
 Parsing is strict: an unknown top-level key or wrong ``action`` value raises
 :class:`fifty_agent_sdk.errors.ParserError` with ``error_phase="schema_validation"``.
 
-The parser performs **exactly one** syntactic recovery pass when
+The parser performs one syntactic recovery pass when
 ``json.loads`` fails on the raw input, or (BR-019) when the raw input nests
 too deeply to be decoded — it strips Markdown code fences (` ``` `
 or ` ```json `) and/or slices between the first ``{`` and the last ``}``, then
-re-attempts decoding. Schema-validation failures are *not* retried.
+re-attempts decoding. When that yields no valid envelope, a last search
+decodes whole top-level objects from their opening brace (BR-033;
+:func:`_find_object`). It never looks inside an object it cannot decode.
+JSON that decodes on the first try and fails the schema is *not* retried.
 
 The :func:`_strip_code_fences` helper is shared with
 :mod:`fifty_agent_sdk.parser.prose_mode` so the prose parser can recover JSON in
@@ -31,6 +34,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -126,6 +130,62 @@ def _strip_code_fences(text: str) -> str | None:
     if open_idx == -1 or close_idx == -1 or close_idx < open_idx:
         return None
     return candidate[open_idx : close_idx + 1]
+
+
+_MAX_OBJECT_STARTS: Final[int] = 8
+"""How many opening braces :func:`_find_object` tries, which bounds its cost."""
+
+_DECODER: Final = json.JSONDecoder()
+
+_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\{[\w .-]*\}")
+"""A name in braces in prose, such as ``{user_id}``. Not a comment or a key."""
+
+
+def _find_object(
+    text: str, max_depth: int, accept: Callable[[dict[str, Any]], bool] | None = None
+) -> dict[str, Any] | None:
+    """Return the JSON object in ``text`` that ``accept`` approves, or ``None``.
+
+    Decodes from an opening brace to wherever that object really ends, so a
+    code fence inside one of its strings does not cut it short (BR-033). Runs
+    only after :func:`_strip_code_fences` found nothing usable. An object
+    followed by another brace is refused: the text may then hold a second,
+    conflicting object, or this one may be inside a broken one. When an object cannot be decoded, the
+    search stops: the next brace may be inside it, and a nested or quoted
+    object is not what the model asked for. Only a :data:`_PLACEHOLDER_RE`
+    is stepped over.
+
+    Args:
+        text: The text to search.
+        max_depth: Deepest nesting to decode (BR-019).
+        accept: Whether a decoded object is the wanted one. ``None`` takes the
+            first object and steps over nothing, not even a placeholder.
+    """
+    start = text.find("{")
+    for _attempt in range(_MAX_OBJECT_STARTS):
+        if start == -1 or json_nesting_exceeds(text[start:], max_depth):
+            return None
+        try:
+            decoded, end = _DECODER.raw_decode(text, start)
+        except (ValueError, RecursionError):
+            placeholder = _PLACEHOLDER_RE.match(text, start)
+            if accept is None or placeholder is None:
+                return None
+            end = placeholder.end()
+        else:
+            if accept is None or accept(decoded):
+                return None if "{" in text[end:] or "}" in text[end:] else decoded
+        start = text.find("{", end)
+    return None
+
+
+def _is_envelope(raw: object) -> bool:
+    """Whether ``raw`` matches the envelope schema."""
+    try:
+        _RawEnvelope.model_validate(raw)
+    except ValidationError:
+        return False
+    return True
 
 
 class JsonModeParser:
@@ -244,6 +304,28 @@ class JsonModeParser:
             return self._recover(completion, first_err)
 
     def _recover(self, completion: str, first_err: ValueError | None) -> Any:
+        """Run the recovery pass, then look for a whole envelope it cut short.
+
+        The fence rule takes the first fenced block, which can be a code block
+        inside the envelope's own ``answer``. When it yields no envelope,
+        :func:`_find_object` decodes from the opening brace instead (BR-033).
+        If that finds nothing either, the first pass's result or error stands.
+        """
+        try:
+            recovered = self._recover_candidate(completion, first_err)
+        except ParserError as exc:
+            if isinstance(exc.__cause__, RecursionError):
+                raise
+            found = _find_object(completion, _MAX_ENVELOPE_DEPTH, _is_envelope)
+            if found is None:
+                raise
+            return found
+        if _is_envelope(recovered):
+            return recovered
+        found = _find_object(completion, _MAX_ENVELOPE_DEPTH, _is_envelope)
+        return recovered if found is None else found
+
+    def _recover_candidate(self, completion: str, first_err: ValueError | None) -> Any:
         """Run the one fence/brace recovery pass of :meth:`_load_json`.
 
         Args:

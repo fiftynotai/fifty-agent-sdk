@@ -19,6 +19,9 @@ from typing import Any, Final
 
 _DEFS_PREFIX: Final[str] = "#/$defs/"
 
+_DEFINITIONS_PREFIX: Final[str] = "#/definitions/"
+"""The name ``$defs`` had before JSON Schema 2019-09; MCP servers still send it."""
+
 _MAX_EXPANSION_DEPTH: Final[int] = 32
 """Cap on ``$ref`` expansion depth.
 
@@ -37,7 +40,11 @@ before exponential expansion can exhaust process memory.
 """
 
 
-def inline_local_refs(node: Any, defs: Mapping[str, Any]) -> Any:
+def inline_local_refs(
+    node: Any,
+    defs: Mapping[str, Any],
+    definitions: Mapping[str, Any] | None = None,
+) -> Any:
     """Return a deep-resolved copy of ``node`` with local ``$defs`` refs inlined.
 
     Every ``{"$ref": "#/$defs/<name>"}`` mapping whose ``<name>`` is present
@@ -45,7 +52,7 @@ def inline_local_refs(node: Any, defs: Mapping[str, Any]) -> Any:
     keys next to a ``$ref`` are preserved by merging them over the resolved
     definition (JSON Schema 2020-12 sibling semantics, which Pydantic v2
     relies on for e.g. a field ``description``). References that cannot be
-    resolved locally — a missing ``<name>``, or a non-``#/$defs/`` URI — are
+    resolved locally — a missing ``<name>``, or any other URI — are
     left untouched: they were dangling before and inlining must not invent
     information the source schema did not carry.
 
@@ -53,6 +60,8 @@ def inline_local_refs(node: Any, defs: Mapping[str, Any]) -> Any:
         node: The schema fragment to resolve (dicts and lists are walked
             recursively; scalars pass through).
         defs: The top-level ``$defs`` mapping the refs resolve against.
+        definitions: The top-level ``definitions`` mapping, the older name of
+            ``$defs``, for ``#/definitions/<name>`` refs (BR-030).
 
     Returns:
         A new structure; the inputs are never mutated.
@@ -65,8 +74,11 @@ def inline_local_refs(node: Any, defs: Mapping[str, Any]) -> Any:
             content; cycle diagnostics name the involved definition ids.
     """
     budget = [_MAX_EXPANDED_NODES]
+    targets = {f"{_DEFS_PREFIX}{name}": target for name, target in defs.items()}
+    for name, target in (definitions or {}).items():
+        targets[f"{_DEFINITIONS_PREFIX}{name}"] = target
     try:
-        return _resolve(node, defs, _stack=(), _depth=0, _budget=budget)
+        return _resolve(node, targets, _stack=(), _depth=0, _budget=budget)
     except RecursionError as exc:
         # Ordinary dict/list nesting does not advance the $ref depth counter.
         # Contain the interpreter's traversal limit at this untrusted-data
@@ -87,16 +99,15 @@ def _resolve(
         raise ValueError(f"$ref expansion exceeded the {_MAX_EXPANDED_NODES}-node budget")
     if isinstance(node, dict):
         ref = node.get("$ref")
-        if isinstance(ref, str) and ref.startswith(_DEFS_PREFIX):
-            name = ref[len(_DEFS_PREFIX) :]
-            target = defs.get(name)
+        if isinstance(ref, str) and ref.startswith((_DEFS_PREFIX, _DEFINITIONS_PREFIX)):
+            target = defs.get(ref)
             if target is None:
                 return {
                     k: _resolve(v, defs, _stack=_stack, _depth=_depth, _budget=_budget)
                     for k, v in node.items()
                 }
-            if name in _stack:
-                cycle = " -> ".join([*_stack, name])
+            if ref in _stack:
+                cycle = " -> ".join(entry.split("/", 2)[2] for entry in (*_stack, ref))
                 raise ValueError(
                     f"recursive $ref cycle detected ({cycle}); a recursive model has no "
                     "finite inline expansion and cannot be emitted as a $defs-free schema"
@@ -109,7 +120,7 @@ def _resolve(
             resolved = _resolve(
                 target,
                 defs,
-                _stack=(*_stack, name),
+                _stack=(*_stack, ref),
                 _depth=_depth + 1,
                 _budget=_budget,
             )

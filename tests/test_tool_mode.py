@@ -369,10 +369,16 @@ def test_native_mode_accepts_unset_or_true_native_tools_enabled(safety: SafetyCo
     assert _loop(ToolMode.NATIVE, safety=safety)._declare_native_tools is True
 
 
-def test_native_mode_with_stream_raises() -> None:
-    """NATIVE rejects stream=True at construction, naming tool_mode (FR-001 AC-4)."""
-    with pytest.raises(ValueError, match=r"tool_mode=ToolMode\.NATIVE conflicts with stream=True"):
-        _loop(ToolMode.NATIVE, stream=True)
+def test_only_legacy_native_mode_rejects_stream() -> None:
+    """NATIVE streams since 2.0.0; the legacy flag names it as the way to (FR-006)."""
+    assert _loop(ToolMode.NATIVE, stream=True)._live_tokens is True
+    with pytest.raises(ValueError, match=r"Use tool_mode=ToolMode\.NATIVE"):
+        _loop(
+            None,
+            parser=JsonModeParser(),
+            safety=SafetyConfig(native_tools_enabled=True),
+            stream=True,
+        )
 
 
 def test_explicit_mode_leaves_the_callers_safety_config_untouched() -> None:

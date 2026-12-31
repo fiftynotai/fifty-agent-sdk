@@ -454,7 +454,10 @@ SCENARIOS_1_8_0: frozenset[str] = frozenset(LOOP_SCENARIOS_1_8_0) | frozenset(
 async def _direct_body(request: ChatRequest, *, stream: bool) -> dict[str, Any]:
     """Serialise one fixed request through the real wire translator (no I/O)."""
     client = OpenAICompatibleClient(
-        api_key="golden", base_url="http://golden.invalid", max_retries=0
+        stream_usage=False,  # FR-006 added it; the goldens predate it
+        api_key="golden",
+        base_url="http://golden.invalid",
+        max_retries=0,
     )
     try:
         return client._build_body(request, model=request.model, stream=stream)

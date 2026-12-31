@@ -69,7 +69,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     ``UndecodableProviderBody`` and ``ErrorEnvelopeProviderBody`` the
     decoded body is the body's bytes read as UTF-8, invalid bytes as
     U+FFFD, whatever ``charset`` the Content-Type names (BR-023 round 2):
-    ``httpx``'s ``Response.text`` decodes with that charset, and for some
+    ``httpx2``'s ``Response.text`` decodes with that charset, and for some
     labels it raises (measured: ``utf-16`` and ``utf-32`` on a UTF-8 body,
     ``hex``, ``base64``, ``rot13``). So a body actually encoded in UTF-16
     or UTF-32 is quoted as its UTF-8 reading, NUL characters included, and
@@ -87,7 +87,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     decodes the body with ``parse()`` in a separate step. Only that step's
     ``ValueError`` and ``RecursionError`` become provider-body errors. An
     error while encoding the request propagates unchanged, with nothing
-    sent: ``UnicodeEncodeError`` for a non-ASCII API key (``httpx`` encodes
+    sent: ``UnicodeEncodeError`` for a non-ASCII API key (``httpx2`` encodes
     headers as ASCII) or for a surrogate code point in a field the adapter
     sends as it is, such as a user or system message (the ``openai`` client
     encodes the body as strict UTF-8; the fields the model writes are escaped
@@ -156,7 +156,7 @@ Provider bodies and context-window errors (BR-021, BR-023)
     ``APIError`` for a mid-stream error event, so no rate limit was
     measured there. It is never applied to ``UndecodableProviderBody`` from
     ``stream()``, whose message holds no provider text, to any other
-    failure while a stream is read (an ``httpx`` read error, for example),
+    failure while a stream is read (an ``httpx2`` read error, for example),
     or to the bodies the list above leaves unhandled. When the full text
     contains ``max_prompt_length``, ``context_length_exceeded`` or
     ``maximum context length`` (compared case-insensitively), or the
@@ -254,20 +254,26 @@ Model-written text in requests (BR-024)
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+import sys
 from collections.abc import AsyncIterator
-from types import TracebackType
-from typing import Any, Literal, get_args
+from dataclasses import dataclass
+from types import SimpleNamespace, TracebackType
+from typing import Any, Literal, Self, TypeGuard, get_args
 
-import httpx
+import httpx2
+import structlog
 from openai import (
     APIConnectionError,
     APIError,
+    APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
     RateLimitError,
 )
+from pydantic import ValidationError
 
 from fifty_agent_sdk._json_depth import MAX_TOOL_ARGS_DEPTH, json_nesting_exceeds
 from fifty_agent_sdk._model_json import dumps_for_model, escape_surrogates
@@ -280,6 +286,8 @@ from fifty_agent_sdk.llm.types import (
     ToolCall,
     Usage,
 )
+
+_log = structlog.get_logger(__name__)
 
 # OpenAI returns ``"function_call"`` as a legacy finish reason that maps to
 # our protocol's ``"tool_calls"``. Anything outside this map is treated as an
@@ -351,16 +359,52 @@ _ERROR_ENVELOPE_PREFIX: str = "Provider returned an error object instead of a co
 _MaxTokensParam = Literal["max_tokens", "max_completion_tokens"]
 """Request-body key that carries :attr:`ChatRequest.max_tokens` on the wire."""
 
-# OpenAI's reasoning-model families (o1 / o3 / o4 and gpt-5.x) reject
+# OpenAI's reasoning-model families (o1 / o3 / o4 and gpt-5 onward) reject
 # ``max_tokens`` with HTTP 400 ("Unsupported parameter ... Use
 # 'max_completion_tokens' instead"), including when served through
 # OpenAI-compatible gateways. Matches the bare family name or a family name
 # followed by a non-alphanumeric suffix (``gpt-5.1``, ``o3-mini``), optionally
 # behind a routing/fine-tune prefix (``openai/gpt-5``, ``ft:o4-mini:...``).
+# BR-036: later families count too, up to gpt-19: a wider rule would match
+# Azure's ``gpt-35-turbo``.
 _MAX_COMPLETION_TOKENS_MODEL_RE = re.compile(
-    r"^(?:.*[/:])?(?:gpt-5|o[134])(?![0-9a-z])",
+    r"^(?:.*[/:])?(?:gpt-(?:[5-9]|1[0-9])|o[134])(?![0-9a-z])",
     re.IGNORECASE,
 )
+
+# BR-036: OpenAI documents that GPT-6 Astra takes no custom temperature. The
+# rule covers the whole family and later ones up to gpt-19, because the only
+# effect is to leave out a value the caller never chose.
+_NO_DEFAULT_TEMPERATURE_MODEL_RE = re.compile(
+    r"^(?:.*[/:])?gpt-(?:[6-9]|1[0-9])(?![0-9a-z])",
+    re.IGNORECASE,
+)
+
+
+def _is_http_response(value: object) -> TypeGuard[httpx2.Response]:
+    """Whether ``value`` is a response of ``httpx2``, or of the older ``httpx``.
+
+    ``openai`` 3.x still accepts an ``httpx.AsyncClient`` (MG-002), whose
+    responses have the same members. ``httpx`` is looked up rather than
+    imported: this package does not depend on it.
+    """
+    legacy = getattr(sys.modules.get("httpx"), "Response", None)
+    return isinstance(value, httpx2.Response) or (legacy is not None and isinstance(value, legacy))
+
+
+def _wire_temperature(request: ChatRequest, model: str) -> float | None:
+    """The ``temperature`` to send, or ``None`` to leave the key out (BR-036).
+
+    A value the caller set is always sent. The ``0.0`` that
+    :attr:`ChatRequest.temperature` defaults to is left out for GPT-6 to
+    GPT-19 models. ``model_fields_set`` tells the two apart; it survives
+    ``model_copy``.
+    """
+    if "temperature" not in request.model_fields_set and _NO_DEFAULT_TEMPERATURE_MODEL_RE.match(
+        model
+    ):
+        return None
+    return request.temperature
 
 
 def _is_context_length_exceeded(text: str, code: object = None) -> bool:
@@ -409,6 +453,37 @@ def _classify(context: dict[str, Any], text: str, code: object = None) -> dict[s
     return {**context, "type": "ContextLengthExceeded", "classified_from": context["type"]}
 
 
+def _excerpt(text: str) -> str:
+    """The start of ``text``, marked when it was cut."""
+    if len(text) <= _MAX_PROVIDER_BODY_EXCERPT:
+        return text
+    return text[:_MAX_PROVIDER_BODY_EXCERPT] + _PROVIDER_BODY_TRUNCATION_MARKER
+
+
+def _error_text(error: APIError) -> tuple[str, str]:
+    """The message for ``error``, and the full text to classify it on (MG-002).
+
+    ``openai`` 3.x (seen in 3.76.1, not 3.0.0) puts only a JSON body's ``message`` field into the
+    exception text, so a plain-text body, or JSON without that field, would
+    reach the caller as a bare ``"Error code: 400"``. Such a body is appended,
+    cut to :data:`_MAX_PROVIDER_BODY_EXCERPT` characters in the message.
+    """
+    text = str(error)
+    body = error.body
+    if not isinstance(error, APIStatusError) or not body:
+        return text, text
+    if text != f"Error code: {error.status_code}":
+        return text, text
+    if isinstance(body, str):
+        detail = body.strip()
+    else:
+        try:
+            detail = json.dumps(body, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError):
+            return text, text
+    return f"{text} - {_excerpt(detail)}", f"{text} - {detail}"
+
+
 def _provider_body_error(
     text: str,
     *,
@@ -441,14 +516,10 @@ def _provider_body_error(
     Returns:
         The error to raise.
     """
-    stripped = text.strip()
-    excerpt = stripped[:_MAX_PROVIDER_BODY_EXCERPT]
-    if len(stripped) > _MAX_PROVIDER_BODY_EXCERPT:
-        excerpt += _PROVIDER_BODY_TRUNCATION_MARKER
     context: dict[str, Any] = {"model": model, "type": type_, "body_length": len(text)}
     if extra:
         context.update(extra)
-    return LLMError(prefix + excerpt, context=_classify(context, text))
+    return LLMError(prefix + _excerpt(text.strip()), context=_classify(context, text))
 
 
 def _media_type(content_type: str | None) -> str:
@@ -463,67 +534,153 @@ def _media_type(content_type: str | None) -> str:
     return content_type.split(";", 1)[0].strip().casefold()
 
 
-class OpenAICompatibleClient:
-    """:class:`LLMClient` implementation backed by the ``openai`` Python SDK.
+def _decode_body(raw_response: Any, *, model: str) -> Any:  # noqa: ANN401 - SDK shape is opaque
+    """Decode a raw ``openai`` response, reporting a body it cannot decode as an ``LLMError``."""
+    # The decode step (`parse()`) decodes the provider's bytes and
+    # builds the openai model from them; it encodes nothing, so a
+    # ValueError or RecursionError from it is reported as a body the
+    # client could not decode. The order is load-bearing:
+    # JSONDecodeError (a ValueError) first.
+    try:
+        return raw_response.parse()
+    except json.JSONDecodeError as e:
+        # BR-021: a 200 labelled JSON whose text is not JSON. `e.doc` is
+        # the decoded body.
+        raise _provider_body_error(
+            e.doc,
+            model=model,
+            type_="NonJsonProviderBody",
+            prefix=_NON_JSON_BODY_PREFIX,
+        ) from e
+    except (ValueError, RecursionError) as e:
+        # BR-023: a 200 that the client could not decode: not valid
+        # UTF-8 (UnicodeDecodeError), an integer literal over the
+        # interpreter's digit limit (bare ValueError) or nested past the
+        # decoder (RecursionError). `decode_error` names the exception
+        # class; its text is not parsed (coding_guidelines §3). The
+        # quote is the body's bytes read as UTF-8 with invalid bytes as
+        # U+FFFD, whatever `charset` the Content-Type names: httpx2's
+        # `.text` decodes with that charset and can itself raise (for
+        # example `charset=utf-16` or `charset=hex`; BR-023 round 2).
+        raise _provider_body_error(
+            raw_response.http_response.content.decode("utf-8", "replace"),
+            model=model,
+            type_="UndecodableProviderBody",
+            prefix=_UNDECODABLE_BODY_PREFIX,
+            extra={"decode_error": type(e).__name__},
+        ) from e
 
-    Works against any OpenAI-compatible ``/v1/chat/completions`` endpoint.
-    Provider variation is absorbed by ``base_url`` — the same client class
-    drives OpenAI itself, GDC, and local OSS servers.
 
-    Async context management
-        The client is an async context manager: ``async with
-        OpenAICompatibleClient(...) as client:`` closes the underlying
-        connection pool on exit via :meth:`aclose`. Without the context
-        manager, call :meth:`aclose` explicitly — an unclosed client leaks
-        its ``httpx.AsyncClient`` pool until GC.
+@dataclass
+class _StreamedToolCall:
+    """One tool call being assembled from stream fragments."""
 
-    Args:
-        api_key: API key passed to the upstream provider. Required even for
-            local servers that ignore it; pass any non-empty string.
-        base_url: Override the default OpenAI base URL. Use for GDC or a
-            self-hosted endpoint. ``None`` means use the SDK default.
-        model: Default model identifier used when a :class:`ChatRequest` does
-            not set one. ``None`` means callers MUST set ``request.model``.
-        timeout: Per-request timeout in seconds. Defaults to ``60.0``.
-        max_retries: SDK-level retry count for transient failures (429, 5xx,
-            connection errors). Defaults to ``2``. Set to ``0`` to make
-            errors surface immediately, which is what tests want.
-        http_client: Optional pre-configured ``httpx.AsyncClient``. Useful for
-            tests that need to inject a mock transport. When omitted, the
-            SDK builds its own client, OWNS it, and closes it on
-            :meth:`aclose`. An INJECTED client is NOT closed by
-            :meth:`aclose` — its lifecycle belongs to the caller. This
-            owned-vs-injected discipline mirrors
-            :class:`fifty_agent_sdk.mcp.client.MCPClient`.
-        max_tokens_param: Which request-body key carries
-            :attr:`ChatRequest.max_tokens`. ``None`` (the default) picks per
-            request from the model name: ``"max_completion_tokens"`` for
-            OpenAI reasoning-model families (``o1`` / ``o3`` / ``o4`` /
-            ``gpt-5*``, which reject ``max_tokens``), ``"max_tokens"`` for
-            everything else. Set it explicitly when the model name does not
-            reveal the family — e.g. an Azure deployment name — or to force
-            ``"max_tokens"`` for a server that does not understand
-            ``max_completion_tokens``. Has no effect when ``max_tokens`` is
-            unset. On reasoning models the cap includes reasoning tokens, so
-            a small cap can exhaust the budget before any visible output.
+    id: str | None = None
+    name: str = ""
+    arguments: str = ""
+    may_repeat: bool = False
+    """Whether it can be the previous call's name sent again, not a new call."""
+
+
+class _StreamedToolCalls:
+    """Assembles the tool calls of one stream (FR-006).
+
+    Fragments are matched by ``index``. Compatible servers differ from OpenAI
+    in three ways this allows for: no ``index``, one ``index`` reused for
+    several calls (each new call then has its own id and name), and a new id on
+    every fragment of one call (those carry no name).
     """
+
+    def __init__(self) -> None:
+        self.calls: list[_StreamedToolCall] = []
+        self._by_index: dict[int, _StreamedToolCall] = {}
+
+    def add(self, raw: Any) -> None:  # noqa: ANN401 - SDK shape is opaque
+        """Add the fragments in one upstream chunk, if it has any."""
+        choices = getattr(raw, "choices", None)
+        delta = getattr(choices[0], "delta", None) if choices else None
+        fragments = getattr(delta, "tool_calls", None)
+        if not isinstance(fragments, list):
+            return
+        for fragment in fragments:
+            function = getattr(fragment, "function", None)
+            name = getattr(function, "name", None) or ""
+            call = self._find(
+                getattr(fragment, "index", None), getattr(fragment, "id", None) or None, name
+            )
+            # The first name stands: some servers repeat it on every fragment.
+            call.name = call.name or name
+            call.arguments += getattr(function, "arguments", None) or ""
+
+    def _find(self, index: int | None, call_id: str | None, name: str) -> _StreamedToolCall:
+        if index is None:
+            call = self.calls[-1] if self.calls else None
+            if call is not None and name and call_id is None and _is_json(call.arguments):
+                # The last call is complete, so this name starts another.
+                self.calls.append(_StreamedToolCall(may_repeat=name == call.name))
+                return self.calls[-1]
+        else:
+            call = self._by_index.get(index)
+        if call is None or (name and call_id is not None and call.id not in (None, call_id)):
+            call = _StreamedToolCall()
+            self.calls.append(call)
+        if index is not None:
+            self._by_index[index] = call
+        call.id = call.id or call_id
+        return call
+
+    def finished(self) -> list[_StreamedToolCall]:
+        """The calls to run, without a repeated name that brought no arguments."""
+        return [call for call in self.calls if call.arguments or not call.may_repeat]
+
+
+_CUT_TOOL_CALL = "The response was cut off inside a tool call."
+
+
+def _is_cut(arguments: str | None, finish_reason: FinishReason) -> bool:
+    """Whether the last tool call lost its arguments when the response was cut off.
+
+    Empty arguments otherwise mean ``{}``, so the tool would run without them.
+    Other reasons do not count: servers have their own names for a normal end,
+    which all read as ``"error"`` here.
+    """
+    return not arguments and finish_reason in ("length", "content_filter")
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+async def _close_stream(stream: object) -> None:
+    """Close an upstream stream; a failure to close is only logged."""
+    close = getattr(stream, "close", None)
+    if close is None:
+        return
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as e:
+        _log.debug("stream_close_failed", error_type=type(e).__name__)
+
+
+class _OpenAIClient:
+    """What the two ``openai``-backed clients share: construction and closing."""
 
     def __init__(
         self,
         *,
         api_key: str,
-        base_url: str | None = None,
-        model: str | None = None,
-        timeout: float = 60.0,
-        max_retries: int = 2,
-        http_client: httpx.AsyncClient | None = None,
-        max_tokens_param: _MaxTokensParam | None = None,
+        base_url: str | None,
+        model: str | None,
+        timeout: float,
+        max_retries: int,
+        http_client: httpx2.AsyncClient | None,
     ) -> None:
-        if max_tokens_param is not None and max_tokens_param not in get_args(_MaxTokensParam):
-            raise ValueError(
-                f"max_tokens_param must be one of {get_args(_MaxTokensParam)} or None; "
-                f"got {max_tokens_param!r}"
-            )
         kwargs: dict[str, Any] = {
             "api_key": api_key,
             "timeout": timeout,
@@ -535,10 +692,9 @@ class OpenAICompatibleClient:
             kwargs["http_client"] = http_client
         self._client = AsyncOpenAI(**kwargs)
         self._default_model = model
-        self._max_tokens_param = max_tokens_param
         # Ownership discipline mirrors MCPClient: an injected http_client is
         # the caller's to close; only the client built here is closed by
-        # aclose(). (`AsyncOpenAI.close()` closes the underlying httpx client
+        # aclose(). (`AsyncOpenAI.close()` closes the underlying HTTP client
         # unconditionally, so it must only be called on the owned path.)
         self._owns_client = http_client is None
         self._closed = False
@@ -557,7 +713,7 @@ class OpenAICompatibleClient:
             await self._client.close()
         self._closed = True
 
-    async def __aenter__(self) -> OpenAICompatibleClient:
+    async def __aenter__(self) -> Self:
         """Enter the async context manager, returning ``self``."""
         return self
 
@@ -569,6 +725,100 @@ class OpenAICompatibleClient:
     ) -> None:
         """Exit the async context manager, closing via :meth:`aclose`."""
         await self.aclose()
+
+    def _model_for(self, request: ChatRequest) -> str:
+        """The model to call: the request's, else the client's default."""
+        model = request.model or self._default_model
+        if not model:
+            raise LLMError(
+                "No model specified: pass `model` to ChatRequest or set a default on the client.",
+                context={"request_model": request.model, "client_default": self._default_model},
+            )
+        return model
+
+
+class OpenAICompatibleClient(_OpenAIClient):
+    """:class:`LLMClient` implementation backed by the ``openai`` Python SDK.
+
+    Works against any OpenAI-compatible ``/v1/chat/completions`` endpoint.
+    Provider variation is absorbed by ``base_url`` — the same client class
+    drives OpenAI itself, GDC, and local OSS servers. OpenAI's own models from
+    GPT-5.4 on call tools here only with ``reasoning_effort="none"``, and some
+    not at all: use
+    :class:`~fifty_agent_sdk.llm.openai_responses.OpenAIResponsesClient` for
+    them (FR-005).
+
+    Async context management
+        The client is an async context manager: ``async with
+        OpenAICompatibleClient(...) as client:`` closes the underlying
+        connection pool on exit via :meth:`aclose`. Without the context
+        manager, call :meth:`aclose` explicitly — an unclosed client leaks
+        its ``httpx2.AsyncClient`` pool until GC.
+
+    Args:
+        api_key: API key passed to the upstream provider. Required even for
+            local servers that ignore it; pass any non-empty string.
+        base_url: Override the default OpenAI base URL. Use for GDC or a
+            self-hosted endpoint. ``None`` means use the SDK default.
+        model: Default model identifier used when a :class:`ChatRequest` does
+            not set one. ``None`` means callers MUST set ``request.model``.
+        timeout: Per-request timeout in seconds. Defaults to ``60.0``.
+        max_retries: SDK-level retry count for transient failures (429, 5xx,
+            connection errors). Defaults to ``2``. Set to ``0`` to make
+            errors surface immediately, which is what tests want.
+        http_client: Optional pre-configured ``httpx2.AsyncClient``, the HTTP
+            library ``openai`` 3.x is built on. An ``httpx.AsyncClient`` still
+            works at runtime while ``openai`` accepts it, but is not in the
+            type (MG-002). Useful for tests that need to inject a mock
+            transport. When omitted, the SDK builds its own client, OWNS it, and closes it on
+            :meth:`aclose`. An INJECTED client is NOT closed by
+            :meth:`aclose` — its lifecycle belongs to the caller. This
+            owned-vs-injected discipline mirrors
+            :class:`fifty_agent_sdk.mcp.client.MCPClient`.
+        max_tokens_param: Which request-body key carries
+            :attr:`ChatRequest.max_tokens`. ``None`` (the default) picks per
+            request from the model name: ``"max_completion_tokens"`` for
+            OpenAI reasoning-model families (``o1`` / ``o3`` / ``o4`` and
+            ``gpt-5`` to ``gpt-19``, which reject ``max_tokens``),
+            ``"max_tokens"`` for everything else. Set it explicitly when the model name does not
+            reveal the family — e.g. an Azure deployment name — or to force
+            ``"max_tokens"`` for a server that does not understand
+            ``max_completion_tokens``. Has no effect when ``max_tokens`` is
+            unset. On reasoning models the cap includes reasoning tokens, so
+            a small cap can exhaust the budget before any visible output.
+        stream_usage: Ask for token usage on streamed responses
+            (``stream_options={"include_usage": True}``; FR-006). Without it
+            most providers report none. Set to ``False`` for a server that
+            rejects ``stream_options``.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout: float = 60.0,
+        max_retries: int = 2,
+        http_client: httpx2.AsyncClient | None = None,
+        max_tokens_param: _MaxTokensParam | None = None,
+        stream_usage: bool = True,
+    ) -> None:
+        if max_tokens_param is not None and max_tokens_param not in get_args(_MaxTokensParam):
+            raise ValueError(
+                f"max_tokens_param must be one of {get_args(_MaxTokensParam)} or None; "
+                f"got {max_tokens_param!r}"
+            )
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            timeout=timeout,
+            max_retries=max_retries,
+            http_client=http_client,
+        )
+        self._max_tokens_param = max_tokens_param
+        self._stream_usage = stream_usage
 
     async def complete(self, request: ChatRequest) -> ChatResponse:
         """Run a single non-streaming completion.
@@ -607,12 +857,7 @@ class OpenAICompatibleClient:
                 the model writes are escaped since BR-024; see the module
                 docstring.
         """
-        model = request.model or self._default_model
-        if not model:
-            raise LLMError(
-                "No model specified: pass `model` to ChatRequest or set a default on the client.",
-                context={"request_model": request.model, "client_default": self._default_model},
-            )
+        model = self._model_for(request)
         body = self._build_body(request, model=model, stream=False)
         try:
             # BR-023: two steps, so that each `except` arm sees only one of
@@ -623,42 +868,10 @@ class OpenAICompatibleClient:
             # ValueError) for a surrogate code point in a field
             # `_serialize_message` sends as it is (a user or system message;
             # BR-024 escapes the model-written fields before this step), and
-            # httpx raises it for a non-ASCII API key, and neither is a
+            # httpx2 raises it for a non-ASCII API key, and neither is a
             # provider body (BR-021 D9; BR-022 and BR-024 added no arm).
             raw_response = await self._client.chat.completions.with_raw_response.create(**body)
-            # The decode step (`parse()`) decodes the provider's bytes and
-            # builds the openai model from them; it encodes nothing, so a
-            # ValueError or RecursionError from it is reported as a body the
-            # client could not decode. The order is load-bearing:
-            # JSONDecodeError (a ValueError) first.
-            try:
-                raw = raw_response.parse()
-            except json.JSONDecodeError as e:
-                # BR-021: a 200 labelled JSON whose text is not JSON. `e.doc` is
-                # the decoded body.
-                raise _provider_body_error(
-                    e.doc,
-                    model=model,
-                    type_="NonJsonProviderBody",
-                    prefix=_NON_JSON_BODY_PREFIX,
-                ) from e
-            except (ValueError, RecursionError) as e:
-                # BR-023: a 200 that the client could not decode: not valid
-                # UTF-8 (UnicodeDecodeError), an integer literal over the
-                # interpreter's digit limit (bare ValueError) or nested past the
-                # decoder (RecursionError). `decode_error` names the exception
-                # class; its text is not parsed (coding_guidelines §3). The
-                # quote is the body's bytes read as UTF-8 with invalid bytes as
-                # U+FFFD, whatever `charset` the Content-Type names: httpx's
-                # `.text` decodes with that charset and can itself raise (for
-                # example `charset=utf-16` or `charset=hex`; BR-023 round 2).
-                raise _provider_body_error(
-                    raw_response.http_response.content.decode("utf-8", "replace"),
-                    model=model,
-                    type_="UndecodableProviderBody",
-                    prefix=_UNDECODABLE_BODY_PREFIX,
-                    extra={"decode_error": type(e).__name__},
-                ) from e
+            raw = _decode_body(raw_response, model=model)
         except APITimeoutError as e:
             raise LLMError(
                 str(e),
@@ -671,15 +884,16 @@ class OpenAICompatibleClient:
             ) from e
         except RateLimitError as e:
             raise LLMError(
-                str(e),
+                _error_text(e)[0],
                 context={"model": model, "type": "RateLimitError"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -697,6 +911,16 @@ class OpenAICompatibleClient:
         ``finish_reason`` without misreading an intermediate delta as
         terminal.
 
+        The terminal chunk is yielded last, once the upstream stream has ended
+        (FR-006). It also carries the stream's usage and the complete
+        ``message.tool_calls``, assembled from their fragments. A stream that
+        breaks off after the finish reason still yields it. One that ends
+        without a finish reason while tool calls are arriving raises
+        :class:`LLMError` with ``context["type"] == "IncompleteStream"``. A
+        response cut off (by the output limit or a filter) before the last
+        call's arguments raises ``"IncompleteToolCall"``, here and in
+        :meth:`complete`.
+
         Non-event-stream responses (BR-021)
             A 200 whose media type is not ``text/event-stream`` (a missing
             ``Content-Type`` included) is read whole before its first chunk
@@ -707,7 +931,7 @@ class OpenAICompatibleClient:
             whatever the body holds: an SSE-framed body with only
             ``data: [DONE]`` gets this error too. If reading the body fails,
             the adapter raises :class:`LLMError` whose ``context["type"]``
-            is the ``httpx`` exception's class name (for example
+            is the ``httpx2`` exception's class name (for example
             ``"ReadError"``) and ``context["phase"]`` is ``"stream"``. A
             ``text/event-stream`` response is not read ahead. One case is
             not recoverable: a body without SSE fields (plain text, or a
@@ -735,18 +959,15 @@ class OpenAICompatibleClient:
                 fixed prefix (before BR-023 ``context["type"]`` was that
                 class name and the message its text). A context-window
                 overflow is ``"ContextLengthExceeded"`` (see the module
-                docstring); a failure of the ``httpx`` read itself, such as
-                a mid-stream ``ReadTimeout``, is never classified.
+                docstring); a failure of the ``httpx2`` read itself, such as
+                a dropped connection, is never classified. A read timeout
+                mid-stream is ``"APITimeoutError"`` or ``"ReadTimeout"``, depending
+                on the ``openai`` 3.x release.
                 Provider-body errors carry ``context["phase"] == "stream"``.
             UnicodeEncodeError: Not wrapped, as for :meth:`complete`: the
                 request could not be encoded, and nothing was sent.
         """
-        model = request.model or self._default_model
-        if not model:
-            raise LLMError(
-                "No model specified: pass `model` to ChatRequest or set a default on the client.",
-                context={"request_model": request.model, "client_default": self._default_model},
-            )
+        model = self._model_for(request)
         body = self._build_body(request, model=model, stream=True)
         try:
             stream = await self._client.chat.completions.create(**body)
@@ -762,15 +983,16 @@ class OpenAICompatibleClient:
             ) from e
         except RateLimitError as e:
             raise LLMError(
-                str(e),
+                _error_text(e)[0],
                 context={"model": model, "type": "RateLimitError"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -780,19 +1002,24 @@ class OpenAICompatibleClient:
             # looking at its Content-Type, and its SSE decoder silently drops
             # a body that is not SSE, so a plain-text error would look like an
             # empty stream. Read every non-event-stream body first (the openai
-            # iterator then replays it from httpx's cache), so its text is
+            # iterator then replays it from httpx2's cache), so its text is
             # still available if it yields no chunk. `getattr` + `isinstance`
-            # keep a stream object without an httpx `response` (another
+            # keep a stream object without an HTTP `response` (another
             # openai release, a test double) on the unbuffered path.
             response = getattr(stream, "response", None)
-            buffered: httpx.Response | None = None
+            buffered: httpx2.Response | None = None
             media_type = ""
-            if isinstance(response, httpx.Response):
+            if _is_http_response(response):
                 media_type = _media_type(response.headers.get("content-type"))
                 if media_type != _EVENT_STREAM_MEDIA_TYPE:
                     await response.aread()
                     buffered = response
             upstream_chunks = 0
+            # FR-006: the chunk with the finish reason is held back until the
+            # stream ends, because the usage chunk comes after it.
+            held: ChatResponse | None = None
+            usage: Usage | None = None
+            calls = _StreamedToolCalls()
             events = aiter(stream)
             while True:
                 # BR-023: only the openai iterator step is inside this `try`.
@@ -808,10 +1035,18 @@ class OpenAICompatibleClient:
                     raw_chunk = await anext(events)
                 except StopAsyncIteration:
                     break
-                except json.JSONDecodeError:
-                    # BR-021's arm below handles it: the event data is text.
-                    raise
-                except (ValueError, RecursionError) as e:
+                except Exception as e:
+                    if held is not None:
+                        # FR-006: the answer is complete; only the usage chunk
+                        # or the end marker was lost.
+                        _log.warning("stream_failed_after_finish", error_type=type(e).__name__)
+                        break
+                    if isinstance(e, json.JSONDecodeError) or not isinstance(
+                        e, (ValueError, RecursionError)
+                    ):
+                        # The arms below handle these (JSONDecodeError: BR-021's,
+                        # because the event data is text).
+                        raise
                     raise LLMError(
                         _UNDECODABLE_STREAM_PREFIX + str(e),
                         context={
@@ -822,7 +1057,21 @@ class OpenAICompatibleClient:
                         },
                     ) from e
                 upstream_chunks += 1
-                yield self._map_chunk(raw_chunk, model=model)
+                chunk = self._map_chunk(raw_chunk, model=model)
+                calls.add(raw_chunk)
+                if chunk.usage.total_tokens:
+                    usage = chunk.usage
+                if held is None and chunk.finish_reason == "in_progress":
+                    yield chunk
+                elif held is None:
+                    held = chunk
+                elif chunk.message.content:
+                    # Text after the finish reason: keep it, in order.
+                    late, held = held.message, held.model_copy(update={"message": chunk.message})
+                    if late.content:
+                        yield chunk.model_copy(
+                            update={"message": late, "finish_reason": "in_progress"}
+                        )
             if buffered is not None and upstream_chunks == 0:
                 raise _provider_body_error(
                     buffered.text,
@@ -833,6 +1082,24 @@ class OpenAICompatibleClient:
                         "phase": "stream",
                         "content_type": media_type[:_MAX_CONTENT_TYPE_LENGTH],
                     },
+                )
+            if held is not None:
+                if calls.calls and _is_cut(calls.calls[-1].arguments, held.finish_reason):
+                    raise LLMError(
+                        _CUT_TOOL_CALL,
+                        context={"model": model, "type": "IncompleteToolCall", "phase": "stream"},
+                    )
+                tool_calls = self._map_stream_tool_calls(calls.finished(), model=model)
+                yield held.model_copy(
+                    update={
+                        "message": held.message.model_copy(update={"tool_calls": tool_calls}),
+                        "usage": usage or held.usage,
+                    }
+                )
+            elif calls.calls:
+                raise LLMError(
+                    "The stream ended before the model finished its tool calls.",
+                    context={"model": model, "type": "IncompleteStream", "phase": "stream"},
                 )
         except APITimeoutError as e:
             raise LLMError(
@@ -845,11 +1112,12 @@ class OpenAICompatibleClient:
                 context={"model": model, "type": "APIConnectionError", "phase": "stream"},
             ) from e
         except APIError as e:
+            message, full_text = _error_text(e)
             raise LLMError(
-                str(e),
+                message,
                 context=_classify(
                     {"model": model, "type": type(e).__name__, "phase": "stream"},
-                    str(e),
+                    full_text,
                     getattr(e, "code", None),
                 ),
             ) from e
@@ -884,6 +1152,10 @@ class OpenAICompatibleClient:
                 str(e),
                 context={"model": model, "type": type(e).__name__, "phase": "stream"},
             ) from e
+        finally:
+            # FR-006: a consumer that stops early must not leave the provider
+            # generating.
+            await _close_stream(stream)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -985,8 +1257,8 @@ class OpenAICompatibleClient:
 
         ``temperature`` is omitted entirely when :attr:`ChatRequest.temperature`
         is ``None`` (the opt-out for providers that reject a non-default
-        temperature); at the ``0.0`` default it is sent, preserving the
-        pre-existing wire shape for every caller that does not opt out.
+        temperature); at the ``0.0`` default it is sent, except for GPT-6 to
+        GPT-19 models (BR-036; :func:`_wire_temperature`).
 
         :attr:`ChatRequest.max_tokens` is sent under the key chosen by
         :meth:`_max_tokens_key` — ``max_tokens`` unless the client option or
@@ -1004,8 +1276,11 @@ class OpenAICompatibleClient:
             "messages": [self._serialize_message(m) for m in request.messages],
             "stream": stream,
         }
-        if request.temperature is not None:
-            body["temperature"] = request.temperature
+        if stream and self._stream_usage:
+            body["stream_options"] = {"include_usage": True}
+        temperature = _wire_temperature(request, model)
+        if temperature is not None:
+            body["temperature"] = temperature
         if request.max_tokens is not None:
             body[self._max_tokens_key(model)] = request.max_tokens
         if request.response_format is not None:
@@ -1014,13 +1289,7 @@ class OpenAICompatibleClient:
             body["tools"] = request.tools
             body["tool_choice"] = request.tool_choice or "auto"
         if request.reasoning_effort is not None:
-            # FR-002 D5: `extra_body`, NOT the typed `reasoning_effort=` kwarg
-            # of `chat.completions.create`. The declared floor `openai>=1.30.0`
-            # predates that kwarg, and generated `create()` methods take no
-            # **kwargs, so on an older in-range `openai` the typed kwarg raises
-            # a TypeError that the APIError arms in complete()/stream() never
-            # wrap into LLMError. `extra_body` exists across the whole declared
-            # range and merges at the top level of the JSON body.
+            # FR-002 D5: `extra_body` merges at the top level of the JSON body.
             # FR-002 D3: no model-name gate (unlike BR-018's max_tokens key).
             # That rule TRANSLATES a portable field; a gate here would only
             # FILTER out an explicit consumer instruction on a guess from the
@@ -1046,7 +1315,7 @@ class OpenAICompatibleClient:
         raw: Any,  # noqa: ANN401 - SDK shape is opaque
         *,
         model: str,
-        response: httpx.Response,
+        response: httpx2.Response,
     ) -> ChatResponse:
         """Map a non-streaming SDK response into our :class:`ChatResponse`.
 
@@ -1112,7 +1381,7 @@ class OpenAICompatibleClient:
                     # Quote and classify the whole body text, as the streamed
                     # twin does (`NonStreamProviderBody`), so a `code`-only
                     # overflow classifies on both. The text is the bytes read
-                    # as UTF-8 with replacement, not httpx's `.text`, which
+                    # as UTF-8 with replacement, not httpx2's `.text`, which
                     # decodes with the `charset` the Content-Type names and can
                     # raise (BR-023 round 2).
                     raise _provider_body_error(
@@ -1130,7 +1399,12 @@ class OpenAICompatibleClient:
             content = sdk_message.content if sdk_message.content is not None else ""
             finish_reason = cls._normalize_finish_reason(choice.finish_reason)
             usage = cls._map_usage(raw.usage)
-            tool_calls = cls._map_tool_calls(getattr(sdk_message, "tool_calls", None), model=model)
+            raw_calls = getattr(sdk_message, "tool_calls", None)
+            if raw_calls and _is_cut(raw_calls[-1].function.arguments, finish_reason):
+                raise LLMError(
+                    _CUT_TOOL_CALL, context={"model": model, "type": "IncompleteToolCall"}
+                )
+            tool_calls = cls._map_tool_calls(raw_calls, model=model)
             # BR-023: built inside the `try`, so a field of the wrong JSON type
             # reaches the arm below instead of escaping complete() raw.
             return ChatResponse(
@@ -1270,6 +1544,26 @@ class OpenAICompatibleClient:
         return mapped
 
     @classmethod
+    def _map_stream_tool_calls(
+        cls, calls: list[_StreamedToolCall], *, model: str
+    ) -> list[ToolCall] | None:
+        """Map assembled streamed calls with the checks of :meth:`_map_tool_calls` (FR-006)."""
+        raw = [
+            SimpleNamespace(
+                id=call.id,
+                function=SimpleNamespace(name=call.name, arguments=call.arguments),
+            )
+            for call in calls
+        ]
+        try:
+            return cls._map_tool_calls(raw, model=model)
+        except ValidationError as e:
+            raise LLMError(
+                "provider tool_call has no usable name",
+                context={"model": model, "type": "MalformedResponse", "phase": "stream"},
+            ) from e
+
+    @classmethod
     def _map_chunk(cls, raw: Any, *, model: str) -> ChatResponse:  # noqa: ANN401 - SDK shape is opaque
         """Map a streaming SDK chunk into a delta-carrying :class:`ChatResponse`.
 
@@ -1308,10 +1602,8 @@ class OpenAICompatibleClient:
             choice = choices[0]
             delta = choice.delta
             content = ""
-            # NOTE: native tool_calls are intentionally NOT mapped here. A
-            # native tool-decision turn is non-streamed (BR-007 D5), and the
-            # loop's native precedence branch only fires when a real
-            # ChatResponse carries tool_calls — streamed turns never go native.
+            # Tool calls arrive in fragments, which `stream()` assembles onto
+            # the terminal chunk (FR-006).
             if delta is not None and delta.content is not None:
                 content = delta.content
             upstream_finish = choice.finish_reason

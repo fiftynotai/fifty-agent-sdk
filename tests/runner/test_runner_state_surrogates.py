@@ -36,7 +36,7 @@ not raise there (by reading; not run).
 No new code path here logs message text, so these tests use pytest's
 default output capture, which writes with ``errors="replace"`` and so could
 not show a log line raising. BR-025 probes P1 and P5 ran runs of the same
-shapes, over ``httpx.MockTransport``, under structlog's default
+shapes, over ``httpx2.MockTransport``, under structlog's default
 configuration with stdout a strict UTF-8 file, and no log line raised.
 
 What these do NOT pin: Postgres, a real Redis server, ``tool_calls``

@@ -100,3 +100,32 @@ def test_inline_local_refs_contains_ordinary_nesting_recursion_error() -> None:
         inline_local_refs(node, {})
     assert isinstance(exc.value.__cause__, RecursionError)
     assert "SCHEMA_SECRET_MUST_NOT_ESCAPE" not in str(exc.value)
+
+
+def test_draft_07_definitions_are_inlined() -> None:
+    """BR-030: ``#/definitions/`` is the older name of ``#/$defs/``."""
+    defs = {"City": {"type": "string"}}
+    node = {"a": {"$ref": "#/definitions/City"}, "b": {"$ref": "#/$defs/City"}}
+    assert inline_local_refs(node, {}, defs) == {
+        "a": {"type": "string"},
+        "b": {"$ref": "#/$defs/City"},
+    }
+
+
+def test_definitions_cycle_is_refused() -> None:
+    defs = {"Node": {"properties": {"next": {"$ref": "#/definitions/Node"}}}}
+    with pytest.raises(ValueError, match="Node -> Node"):
+        inline_local_refs({"$ref": "#/definitions/Node"}, {}, defs)
+
+
+def test_definitions_share_the_depth_and_node_limits() -> None:
+    chain: dict[str, Any] = {f"D{i}": {"$ref": f"#/definitions/D{i + 1}"} for i in range(32)}
+    chain["D32"] = {"type": "string"}
+    with pytest.raises(ValueError, match="exceeded 32 levels"):
+        inline_local_refs({"$ref": "#/definitions/D0"}, {}, chain)
+
+    child = [{"$ref": f"#/definitions/D{i}"} for i in range(15)]
+    fanout: dict[str, Any] = {f"D{i}": {"l": child[i + 1], "r": child[i + 1]} for i in range(14)}
+    fanout["D14"] = {"type": "string"}
+    with pytest.raises(ValueError, match="node budget"):
+        inline_local_refs(child[0], {}, fanout)

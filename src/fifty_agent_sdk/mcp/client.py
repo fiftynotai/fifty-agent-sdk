@@ -1,58 +1,60 @@
 """MCP client wrapping the official :mod:`mcp` Python SDK.
 
 :class:`MCPClient` is a thin wrapper around the official ``mcp`` SDK's
-:class:`mcp.ClientSession` over Streamable HTTP. The JSON-RPC wire, envelope
-correlation, session-id handling, and protocol handshake are owned by
-``mcp`` (pinned ``mcp>=1.27.0,<2.0.0``); this module is responsible only for
-the fifty-agent-sdk-facing contract: typed :class:`MCPToolDef`s out of
-``tools/list``, the unwrapped tool payload out of ``tools/call``, the uniform
+:class:`mcp.Client` over Streamable HTTP. The JSON-RPC wire, envelope
+correlation, session-id handling, and protocol negotiation are owned by
+``mcp`` 2.x; this module is responsible only for the fifty-agent-sdk-facing
+contract: typed :class:`MCPToolDef`s out of ``tools/list``, the unwrapped tool
+payload out of ``tools/call``, the uniform
 :class:`fifty_agent_sdk.errors.MCPError` translation, and auth-header redaction.
 
 Transport
     The protocol/transport machinery lives behind a
     :class:`fifty_agent_sdk.mcp.transport.Transport`. The default
-    :class:`fifty_agent_sdk.mcp.transport.StreamableHttpTransport` establishes the
-    Streamable HTTP stream pair and yields an already-``initialize()``d
-    session. A future stdio transport implements the same seam without any
-    change to :class:`MCPClient` or its consumers.
+    :class:`fifty_agent_sdk.mcp.transport.StreamableHttpTransport` yields a
+    connected client. A future stdio transport implements the same seam
+    without any change to :class:`MCPClient` or its consumers.
 
-Session lifecycle — session-per-call
-    Each :meth:`discover`/:meth:`invoke` opens a fresh session
-    (``initialize`` → call → close). This preserves the original "no
-    persistent connection" mental model, keeps :meth:`aclose` trivial, and
-    lets callable ``auth`` resolve fresh per call (token rotation). A
-    lazy-persistent single-session optimization is a deferred follow-up.
+Connection lifecycle — one per call
+    Each :meth:`discover`/:meth:`invoke` opens a fresh connection. This keeps
+    :meth:`aclose` trivial and lets callable ``auth`` resolve fresh per call
+    (token rotation). What the client keeps is how the server negotiated
+    (MG-001): :meth:`discover`, and the first :meth:`invoke` without one, ask
+    the server; later calls reuse the answer until one fails. Measured with
+    ``mcp`` 2.4.1, an :meth:`invoke` after that costs 1 HTTP request on a
+    server speaking protocol 2026-07-28 and 5 on an older stateful one
+    (6 before MG-001). Structured output is not checked against the tool's
+    output schema: that took a ``tools/list`` per call.
 
 Authentication
     The constructor accepts an ``auth`` argument that is either a static
     ``Mapping[str, str]`` (e.g. ``{"Authorization": "Bearer ..."}``) or an
     async callable returning the same shape on each invocation. Callables
-    enable token rotation without re-creating the client. In ``mcp 1.27.0``
-    the supported auth/header seam is the injected :class:`httpx.AsyncClient`
-    (transport-level ``headers=/auth=`` are deprecated and ignored), so
-    resolved auth headers are merged onto the httpx client inside the
+    enable token rotation without re-creating the client. Resolved auth
+    headers are merged onto the :class:`httpx2.AsyncClient` inside the
     transport. Auth header values are NEVER logged and NEVER appear in
     :class:`fifty_agent_sdk.errors.MCPError` context — header names registered
     through ``auth`` are tracked and redacted via :func:`_redact_headers`
     before any header dict is ever captured.
 
 Retry policy
-    ``connect_retries`` is forwarded to the owned httpx transport
-    (``httpx.AsyncHTTPTransport(retries=...)``) as a connect-level retry.
+    ``connect_retries`` is forwarded to the owned HTTP transport
+    (``httpx2.AsyncHTTPTransport(retries=...)``) as a connect-level retry.
     When an external ``client`` is injected this is a documented no-op (the
     injected client's transport governs). Application-level 5xx retry is out
     of scope — those surface as :class:`MCPError`.
 
 Timeouts
     ``connect_timeout_seconds`` and ``read_timeout_seconds`` map to the owned
-    httpx :class:`httpx.Timeout` and the session ``read_timeout_seconds``. A
-    timeout surfaces as :class:`MCPError` with ``context["wrapped"]`` set to
-    the httpx timeout class name.
+    client's :class:`httpx2.Timeout` and the ``mcp`` read timeout. A timeout
+    surfaces as :class:`MCPError`: with ``context["wrapped"]`` set to the
+    ``httpx2`` class name when the HTTP client gives up first, and with
+    ``context["error_code"]`` when ``mcp`` does.
 
 Error contract
     Every public method either returns successfully or raises
-    :class:`MCPError`. No ``mcp`` SDK exceptions (``McpError``) and no
-    ``httpx`` exceptions leak — they are unwrapped from anyio
+    :class:`MCPError`. No ``mcp`` SDK exceptions (its own ``MCPError``) and no
+    ``httpx2`` exceptions leak — they are unwrapped from anyio
     ``ExceptionGroup``s and translated into :class:`MCPError`. An exception
     raised by a callable ``auth`` provider (e.g. a token endpoint being down)
     is translated the same way, with only the exception TYPE captured in
@@ -94,15 +96,21 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, TypeAlias
 
-import httpx
+import httpx2
 import structlog
-from mcp.shared.exceptions import McpError
+from mcp import Client
+from mcp import MCPError as ProtocolError
 from mcp.types import CallToolResult, Tool
 from pydantic import BaseModel, ConfigDict, Field
 
 from fifty_agent_sdk._model_json import escape_for_log
 from fifty_agent_sdk.errors import MCPError
-from fifty_agent_sdk.mcp.transport import StreamableHttpTransport, Transport
+from fifty_agent_sdk.mcp.transport import (
+    Exchange,
+    ServerEra,
+    StreamableHttpTransport,
+    Transport,
+)
 
 _log: Final = structlog.get_logger(__name__)
 """Module-level structured logger.
@@ -112,8 +120,14 @@ milliseconds. Headers are NEVER logged — the redaction contract is enforced
 by funnelling all header dicts through :func:`_redact_headers` before any
 log or :class:`MCPError` context capture. The underlying ``mcp`` transport
 may log a session id at INFO; a session id is not a secret, but no auth
-material ever reaches those lines because auth lives on the httpx client.
+material ever reaches those lines because auth lives on the HTTP client.
 """
+
+_MAX_TOOL_PAGES: Final[int] = 1_000
+"""Most ``tools/list`` pages :meth:`MCPClient.discover` follows (BR-030)."""
+
+_HTTP_ERROR_STAND_IN: Final = "Server returned an error response"
+"""The message ``mcp`` 2.x gives an HTTP error whose body is not a JSON-RPC error."""
 
 _REDACTION_SENTINEL: Final[str] = "<redacted>"
 """Replacement value substituted for any redacted header value."""
@@ -172,20 +186,20 @@ class MCPClientConfig(BaseModel):
             (e.g. ``"https://mcp.example.com/mcp"``). Used verbatim; the
             client does NOT append paths.
         connect_timeout_seconds: TCP connect timeout passed to
-            :class:`httpx.Timeout`.
+            :class:`httpx2.Timeout`.
         read_timeout_seconds: Per-call read/write/pool timeout passed to
-            :class:`httpx.Timeout` and the :class:`mcp.ClientSession`
-            read timeout. The ``Registry``'s ``tool_timeout`` wraps the whole
-            adapter call (loop safety budget); this httpx-level timeout is the
+            :class:`httpx2.Timeout` and the :class:`mcp.Client` read
+            timeout. The ``Registry``'s ``tool_timeout`` wraps the whole
+            adapter call (loop safety budget); this HTTP-level timeout is the
             inner budget and SHOULD be smaller than the outer one.
         connect_retries: Number of TCP connect retries for the owned
-            :class:`httpx.AsyncHTTPTransport`. A documented no-op when an
+            :class:`httpx2.AsyncHTTPTransport`. A documented no-op when an
             external ``client`` is injected (config-shape stability for
             vendored construction sites — kept, not dropped). Application-level
             5xx retry is out of scope; those responses surface as
             :class:`MCPError`.
         user_agent: Value of the ``User-Agent`` request header set on the
-            owned httpx client. A documented no-op when an external ``client``
+            owned HTTP client. A documented no-op when an external ``client``
             is injected (that client's headers win). Kept for config-shape
             stability.
     """
@@ -231,8 +245,8 @@ def _iter_leaf_exceptions(exc: BaseException) -> list[BaseException]:
 
     The ``mcp`` transport runs the stream pair inside an anyio task group, so
     a transport/protocol failure surfaces as an ``ExceptionGroup`` wrapping
-    the real cause (``httpx.ConnectError``, ``httpx.ReadTimeout``,
-    ``httpx.HTTPStatusError``, or :class:`mcp.shared.exceptions.McpError`).
+    the real cause (``httpx2.ConnectError``, ``httpx2.ReadTimeout``,
+    ``httpx2.HTTPStatusError``, or :class:`mcp.MCPError`).
     A non-group exception returns as a single-element list.
     """
     if isinstance(exc, BaseExceptionGroup):
@@ -241,6 +255,19 @@ def _iter_leaf_exceptions(exc: BaseException) -> list[BaseException]:
             leaves.extend(_iter_leaf_exceptions(sub))
         return leaves
     return [exc]
+
+
+def _content_block(block: BaseModel) -> dict[str, Any]:
+    """One content block as a JSON dict, with the key names ``mcp`` 1.x gave it.
+
+    ``mcp`` 2.x names its attributes in snake_case, so a plain ``model_dump``
+    would turn ``mimeType`` into ``mime_type`` for every consumer (MG-001).
+    """
+    dumped = block.model_dump(mode="json", by_alias=True)
+    for part in (dumped, dumped.get("resource")):
+        if isinstance(part, dict) and "_meta" in part:
+            part["meta"] = part.pop("_meta")
+    return dumped
 
 
 # ---------------------------------------------------------------------------
@@ -276,7 +303,7 @@ class _MCPCallError:
             (``"MCP tool '<name>' returned isError=True"``). This is the ONLY
             field surfaced into the model-facing observation.
         content: The server's error content blocks serialised verbatim to plain
-            JSON dicts (``[c.model_dump(mode="json") for c in result.content]``).
+            JSON dicts (:func:`_content_block`).
             Retained for logs/diagnostics ONLY — see the security note on
             :meth:`MCPClient._unwrap_invoke_result`. The adapter MUST NOT splice
             this into the model observation unredacted.
@@ -351,7 +378,7 @@ class MCPClient:
             token rotation). Header names appearing in this mapping are
             tracked as sensitive and stripped before any header dict
             reaches a log line or :class:`MCPError` context.
-        client: An externally-constructed :class:`httpx.AsyncClient`.
+        client: An externally-constructed :class:`httpx2.AsyncClient`.
             Provided for tests and dependency-injection scenarios; the
             client OWNS the lifecycle of internally-created clients and
             disposes them on :meth:`aclose`, but does NOT close
@@ -413,7 +440,7 @@ class MCPClient:
         config: MCPClientConfig,
         *,
         auth: AuthSpec = None,
-        client: httpx.AsyncClient | None = None,
+        client: httpx2.AsyncClient | None = None,
         on_tool_error: MCPToolErrorHook | None = None,
     ) -> None:
         self._config = config
@@ -428,6 +455,12 @@ class MCPClient:
         self._owns_client = client is None
         self._on_tool_error = on_tool_error
         self._closed: bool = False
+        if any(base.__module__.partition(".")[0] == "httpx" for base in type(client).__mro__):
+            raise TypeError(
+                "MCPClient(client=...) needs an httpx2.AsyncClient; got an httpx client. "
+                "mcp 2.x sends its requests through httpx2 (MG-001)."
+            )
+        self._era = ServerEra()
 
     # ------------------------------------------------------------------
     # Public API
@@ -436,8 +469,9 @@ class MCPClient:
     async def discover(self) -> list[MCPToolDef]:
         """Fetch the remote tool catalog via the ``tools/list`` MCP method.
 
-        Opens a session (``initialize`` → ``list_tools`` → close) and maps each
-        :class:`mcp.types.Tool` into a :class:`MCPToolDef`.
+        Opens a connection, negotiating the protocol afresh, and maps each
+        :class:`mcp.types.Tool` into a :class:`MCPToolDef`. A catalog the
+        server splits into pages is read to the end (BR-030).
 
         Returns:
             A list of :class:`MCPToolDef`.
@@ -446,7 +480,8 @@ class MCPClient:
             MCPError: For any transport failure, protocol/handshake failure,
                 or server-returned JSON-RPC error. Also raised with
                 ``message == "MCP client is closed"`` when invoked after
-                :meth:`aclose`.
+                :meth:`aclose`, and when the server repeats a page cursor or
+                sends more than :data:`_MAX_TOOL_PAGES` pages.
             asyncio.CancelledError: Propagates untouched — including when it
                 arrives as a leaf of a mixed anyio ``BaseExceptionGroup``
                 (cancellation racing a real transport error). See
@@ -468,23 +503,52 @@ class MCPClient:
         log = _log.bind(method="tools/list", server_url=self._config.base_url)
         # Resolve auth ONCE per call (callable providers invoked exactly once).
         headers, _ = await self._resolve_auth()
+        self._era.forget()
+        exchange = Exchange(era=self._era)
         try:
-            transport = self._build_transport(headers)
-            async with transport.connect() as session:
-                result = await session.list_tools()
-        except McpError as exc:
-            raise self._mcp_error_from_protocol(exc, base_context) from exc
-        except RuntimeError as exc:
-            raise self._mcp_error_from_runtime(exc, base_context) from exc
-        except (httpx.HTTPError, BaseExceptionGroup) as exc:
-            raise self._mcp_error_from_transport(exc, base_context) from exc
+            transport = self._build_transport(headers, exchange)
+            async with transport.connect() as connection:
+                tools, paging_error = await self._list_all_tools(connection)
+        except MCPError:
+            raise
+        except (Exception, BaseExceptionGroup) as exc:
+            self._era.forget()
+            raise self._mcp_error_from_transport(exc, base_context, exchange) from exc
+        if paging_error is not None:
+            raise MCPError(paging_error, context=base_context)
         log.debug("mcp.call_ok")
-        return [self._map_tool(tool) for tool in result.tools]
+        return [self._map_tool(tool) for tool in tools]
+
+    @staticmethod
+    async def _list_all_tools(connection: Client) -> tuple[list[Tool], str | None]:
+        """Follow ``nextCursor`` through every ``tools/list`` page.
+
+        Returns:
+            The tools in server order, and why paging was abandoned (``None``
+            when it reached the last page). The reason is returned, not
+            raised, because an exception raised inside the connection's task
+            group reaches the caller wrapped in an ``ExceptionGroup``.
+        """
+        tools: list[Tool] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        for _page in range(_MAX_TOOL_PAGES):
+            result = await (
+                connection.list_tools() if cursor is None else connection.list_tools(cursor=cursor)
+            )
+            tools.extend(result.tools)
+            cursor = result.next_cursor
+            if cursor is None:
+                return tools, None
+            if cursor in seen:
+                return tools, "MCP server repeated a tools/list cursor"
+            seen.add(cursor)
+        return tools, f"MCP server sent more than {_MAX_TOOL_PAGES} tools/list pages"
 
     async def invoke(self, name: str, args: dict[str, Any]) -> Any:
         """Invoke a remote tool via the ``tools/call`` MCP method.
 
-        Opens a session (``initialize`` → ``call_tool`` → close) and unwraps
+        Opens a connection, calls the tool, closes it, and unwraps
         the typed :class:`mcp.types.CallToolResult`.
 
         Args:
@@ -496,8 +560,8 @@ class MCPClient:
             On success, the unwrapped tool payload. When the server populates
             ``structuredContent`` (a JSON object — e.g. a typed/object return),
             that dict is returned verbatim. Otherwise the content blocks are
-            returned as a list of plain JSON dicts
-            (``[c.model_dump(mode="json") for c in result.content]``). No
+            returned as a list of plain JSON dicts with the wire's key names
+            (``mimeType``; ``_meta`` as ``meta``). No
             single-block flattening is performed: a single ``TextContent`` is
             still returned as a one-element list of ``{"type": "text",
             "text": ...}`` dicts. This is the one observable-output shape that
@@ -549,16 +613,16 @@ class MCPClient:
         # callable (before any session work) AND is the single invocation of a
         # side-effecting/one-time token provider (no double-spend).
         headers, _ = await self._resolve_auth()
+        exchange = Exchange(era=self._era)
         try:
-            transport = self._build_transport(headers)
-            async with transport.connect() as session:
-                result = await session.call_tool(name, arguments=args)
-        except McpError as exc:
-            raise self._mcp_error_from_protocol(exc, base_context) from exc
-        except RuntimeError as exc:
-            raise self._mcp_error_from_runtime(exc, base_context) from exc
-        except (httpx.HTTPError, BaseExceptionGroup) as exc:
-            raise self._mcp_error_from_transport(exc, base_context) from exc
+            transport = self._build_transport(headers, exchange)
+            async with transport.connect() as connection:
+                result = await connection.call_tool(name, arguments=args)
+        except MCPError:
+            raise
+        except (Exception, BaseExceptionGroup) as exc:
+            self._era.forget()
+            raise self._mcp_error_from_transport(exc, base_context, exchange) from exc
         log.debug("mcp.call_ok")
         unwrapped = self._unwrap_invoke_result(result, tool_name=name)
         # BR-010: the `on_tool_error` seam fires ONLY inside this branch, which
@@ -572,10 +636,10 @@ class MCPClient:
         return unwrapped
 
     async def aclose(self) -> None:
-        """Close the owned :class:`httpx.AsyncClient`, if any.
+        """Close the owned :class:`httpx2.AsyncClient`, if any.
 
-        Under the session-per-call lifecycle there is no persistent session to
-        unwind — each call already opened and closed its own. Externally-
+        Each call opened and closed its own connection, so there is none to
+        unwind. Externally-
         provided clients are NOT closed; their lifecycle belongs to the
         caller. Idempotent: a second ``aclose()`` is a no-op and does NOT
         raise. After ``aclose()`` returns, calls to :meth:`discover` and
@@ -592,14 +656,14 @@ class MCPClient:
     # Internals
     # ------------------------------------------------------------------
 
-    def _build_transport(self, headers: Mapping[str, str]) -> Transport:
+    def _build_transport(self, headers: Mapping[str, str], exchange: Exchange) -> Transport:
         """Build the per-call transport from already-resolved auth headers.
 
         ``headers`` is the auth mapping resolved ONCE per call by
         :meth:`discover`/:meth:`invoke` (so a side-effecting callable provider
         is invoked exactly once — no double-spend). The transport sets the
-        headers on the httpx client (the supported auth seam in ``mcp
-        1.27.0``).
+        headers on the HTTP client. ``exchange`` carries what earlier calls
+        learned about the server, and brings back the HTTP status of a failure.
         """
         return StreamableHttpTransport(
             base_url=self._config.base_url,
@@ -609,6 +673,7 @@ class MCPClient:
             connect_retries=self._config.connect_retries,
             headers=headers,
             http_client=self._client,
+            exchange=exchange,
         )
 
     async def _resolve_auth(self) -> tuple[Mapping[str, str], frozenset[str]]:
@@ -623,7 +688,7 @@ class MCPClient:
         Raises:
             MCPError: When a callable provider returns a non-Mapping value, or
                 when the callable itself raises (e.g. a token endpoint being
-                down surfacing as :class:`httpx.ConnectError`). A raising
+                down surfacing as :class:`httpx2.ConnectError`). A raising
                 callable is translated so the module's "returns or raises
                 MCPError" contract holds; without it the raw exception would
                 reach :class:`fifty_agent_sdk.tools.registry.Registry`'s
@@ -673,21 +738,30 @@ class MCPClient:
     def _map_tool(self, tool: Tool) -> MCPToolDef:
         """Translate one :class:`mcp.types.Tool` into a typed :class:`MCPToolDef`.
 
-        ``mcp.types.Tool`` guarantees a present (camelCase) ``inputSchema`` and
+        ``mcp.types.Tool`` guarantees a present ``input_schema`` and
         a nullable ``description`` (coerced to ``""``).
         """
         return MCPToolDef(
             name=tool.name,
             description=tool.description or "",
-            input_schema=dict(tool.inputSchema),
+            input_schema=dict(tool.input_schema),
         )
 
-    def _mcp_error_from_protocol(self, exc: McpError, base_context: dict[str, Any]) -> MCPError:
-        """Translate a :class:`mcp.shared.exceptions.McpError` into :class:`MCPError`.
+    def _mcp_error_from_protocol(
+        self, exc: ProtocolError, base_context: dict[str, Any], exchange: Exchange
+    ) -> MCPError:
+        """Translate a :class:`mcp.MCPError` into :class:`MCPError`.
 
         Maps the JSON-RPC ``error.code``/``error.data`` into the context
-        allow-list. Never carries headers.
+        allow-list, plus ``status_code`` when the response was an HTTP error.
+        ``mcp`` 2.x stands in for an HTTP error without a JSON-RPC body with
+        a generic error; that one is reported by its status instead. A
+        connection lost mid-response names the ``httpx2`` error behind it in
+        ``wrapped``. Never carries headers.
         """
+        status = exchange.failed_status
+        if status is not None and exc.message == _HTTP_ERROR_STAND_IN:
+            return self._mcp_error_from_status(status, base_context)
         _log.debug(
             "mcp.protocol_error",
             method=base_context.get("method"),
@@ -700,15 +774,34 @@ class MCPClient:
                 **base_context,
                 "error_code": exc.error.code,
                 "error_data": exc.error.data,
+                **({} if status is None else {"status_code": status}),
+                **(
+                    {"wrapped": type(exc.__cause__).__name__}
+                    if isinstance(exc.__cause__, httpx2.HTTPError)
+                    else {}
+                ),
             },
+        )
+
+    def _mcp_error_from_status(self, status: int, base_context: dict[str, Any]) -> MCPError:
+        """The :class:`MCPError` for an HTTP error response."""
+        _log.debug(
+            "mcp.http_error",
+            method=base_context.get("method"),
+            server_url=self._config.base_url,
+            status_code=status,
+        )
+        return MCPError(
+            f"MCP server returned HTTP {status}",
+            context={**base_context, "status_code": status, "wrapped": "HTTPStatusError"},
         )
 
     def _mcp_error_from_runtime(self, exc: RuntimeError, base_context: dict[str, Any]) -> MCPError:
         """Translate a session/handshake :class:`RuntimeError` into :class:`MCPError`.
 
-        :meth:`mcp.ClientSession.initialize` raises a bare ``RuntimeError`` on
-        an unsupported protocol version, and the session raises one on invalid
-        structured content. Either can surface (bare or nested in the
+        ``initialize`` raises a bare ``RuntimeError`` on an unsupported
+        protocol version, as does a result asking for input this client
+        cannot give. Either can surface (bare or nested in the
         transport's anyio task group) from ``discover``/``invoke``; this keeps
         the uniform-MCPError contract (no ``mcp``/``RuntimeError`` leaks).
         Never carries headers — context is the redaction-safe allow-list plus
@@ -727,14 +820,14 @@ class MCPClient:
         )
 
     def _mcp_error_from_transport(
-        self, exc: BaseException, base_context: dict[str, Any]
+        self, exc: BaseException, base_context: dict[str, Any], exchange: Exchange
     ) -> MCPError:
         """Translate a transport-layer failure into :class:`MCPError`.
 
         Unwraps anyio ``ExceptionGroup``s, then classifies the first relevant
-        leaf: an :class:`httpx.HTTPStatusError` carries ``status_code``; any
-        other ``httpx`` error carries its class name in ``wrapped``; a
-        :class:`mcp.shared.exceptions.McpError` nested inside the group is
+        leaf: an :class:`httpx2.HTTPStatusError` carries ``status_code``; any
+        other ``httpx2`` error carries its class name in ``wrapped``; a
+        :class:`mcp.MCPError` nested inside the group is
         routed through the protocol mapping; a nested ``RuntimeError``
         (e.g. an ``initialize`` protocol-version failure raised inside the
         task group) is routed through the session mapping. Never carries
@@ -758,29 +851,15 @@ class MCPClient:
             if not isinstance(leaf, Exception):
                 raise leaf
         # Prefer a nested protocol error (a 4xx/handshake failure can surface
-        # as an McpError inside the transport task group).
+        # as an ProtocolError inside the transport task group).
         for leaf in leaves:
-            if isinstance(leaf, McpError):
-                return self._mcp_error_from_protocol(leaf, base_context)
+            if isinstance(leaf, ProtocolError):
+                return self._mcp_error_from_protocol(leaf, base_context, exchange)
         for leaf in leaves:
-            if isinstance(leaf, httpx.HTTPStatusError):
-                status = leaf.response.status_code
-                _log.debug(
-                    "mcp.http_error",
-                    method=base_context.get("method"),
-                    server_url=self._config.base_url,
-                    status_code=status,
-                )
-                return MCPError(
-                    f"MCP server returned HTTP {status}",
-                    context={
-                        **base_context,
-                        "status_code": status,
-                        "wrapped": "HTTPStatusError",
-                    },
-                )
+            if isinstance(leaf, httpx2.HTTPStatusError):
+                return self._mcp_error_from_status(leaf.response.status_code, base_context)
         for leaf in leaves:
-            if isinstance(leaf, httpx.HTTPError):
+            if isinstance(leaf, httpx2.HTTPError):
                 wrapped = type(leaf).__name__
                 _log.debug(
                     "mcp.transport_error",
@@ -814,9 +893,9 @@ class MCPClient:
     def _unwrap_invoke_result(self, result: CallToolResult, *, tool_name: str) -> Any:
         """Unwrap the typed ``tools/call`` :class:`mcp.types.CallToolResult`.
 
-        Reached ONLY after :meth:`mcp.ClientSession.call_tool` returned a
+        Reached ONLY after :meth:`mcp.Client.call_tool` returned a
         ``CallToolResult`` without raising — i.e. the transport, protocol, and
-        session are provably healthy. Therefore a ``result.isError`` here is
+        session are provably healthy. Therefore a ``result.is_error`` here is
         always a recoverable *per-call* failure, never a connection failure:
         the latter is raised as :class:`MCPError` at the ``call_tool`` boundary
         (``invoke``) and never enters this function. This call-site structure —
@@ -824,7 +903,7 @@ class MCPClient:
         MCP errors (BR-005).
 
         Recoverable error shape (BR-005):
-            When ``result.isError`` is True, this RETURNS (does not raise) a
+            When ``result.is_error`` is True, this RETURNS (does not raise) a
             :class:`_MCPCallError` carrying a bounded model-safe ``message`` and
             the server's error ``content`` blocks. The
             :class:`fifty_agent_sdk.tools.mcp_provider._MCPToolAdapter` translates
@@ -858,18 +937,18 @@ class MCPClient:
             point; ``on_tool_error`` is.
 
         Success shape:
-            Returns ``result.structuredContent`` when the server provides it
+            Returns ``result.structured_content`` when the server provides it
             (a JSON object), else the content blocks serialised to plain JSON
-            dicts: ``[c.model_dump(mode="json") for c in result.content]``.
+            dicts (:func:`_content_block`).
         """
-        if result.isError:
+        if result.is_error:
             return _MCPCallError(
                 message=f"MCP tool '{tool_name}' returned isError=True",
-                content=[c.model_dump(mode="json") for c in result.content],
+                content=[_content_block(c) for c in result.content],
             )
-        if result.structuredContent is not None:
-            return result.structuredContent
-        return [c.model_dump(mode="json") for c in result.content]
+        if result.structured_content is not None:
+            return result.structured_content
+        return [_content_block(c) for c in result.content]
 
     async def _apply_tool_error_hook(self, err: _MCPCallError, *, tool_name: str) -> _MCPCallError:
         """Apply the ``on_tool_error`` seam to a per-call ``isError`` outcome (BR-010).

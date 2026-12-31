@@ -141,7 +141,8 @@ Text UTF-8 cannot encode (BR-025)
 
 Error wrapping contract
     Every public method wraps :class:`sqlalchemy.exc.SQLAlchemyError`
-    (the SQLAlchemy base class) into
+    (the SQLAlchemy base class), and the :class:`OSError` or asyncpg error
+    a failed connection raises (BR-035), into
     :class:`fifty_agent_sdk.errors.StateStoreError` with:
 
     * ``message``: ``"SqlStateStore.<operation> failed for session_id=<id>"``
@@ -172,6 +173,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import structlog
@@ -189,11 +191,11 @@ try:
         delete,
         func,
         select,
+        update,
     )
     from sqlalchemy.dialects.postgresql import JSONB
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-    from sqlalchemy.exc import SQLAlchemyError
     from sqlalchemy.ext.asyncio import (
         AsyncEngine,
         AsyncSession,
@@ -212,8 +214,10 @@ except ImportError as exc:  # pragma: no cover - exercised via importlib in test
         "fifty_agent_sdk.state.sql requires SQLAlchemy. Install with: pip install 'fifty-agent-sdk[sql]'"
     ) from exc
 
+from fifty_agent_sdk._sql_errors import BACKEND_ERRORS
 from fifty_agent_sdk.errors import StateStoreError
 from fifty_agent_sdk.llm.types import ChatMessage, ToolCall
+from fifty_agent_sdk.state._lineage import plan_truncation
 from fifty_agent_sdk.state._surrogates import escape_message_surrogates
 from fifty_agent_sdk.state.protocol import TRUNK_BRANCH_ID, BranchInfo
 
@@ -497,13 +501,22 @@ output before applying.
 """
 
 
+def _as_utc(value: datetime) -> datetime:
+    """Return a stored timestamp as timezone-aware UTC (BR-035).
+
+    SQLite keeps no offset, so its ``DateTime(timezone=True)`` columns read
+    back naive. Everything the store writes there is UTC.
+    """
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def _wrap_state_store_error(
-    exc: SQLAlchemyError,
+    exc: Exception,
     *,
     session_id: str,
     operation: str,
 ) -> StateStoreError:
-    """Build the SDK's standard wrap of a SQLAlchemy backend failure.
+    """Build the SDK's standard wrap of a database backend failure.
 
     Returns the :class:`StateStoreError`; the caller writes
     ``raise _wrap_state_store_error(...) from exc`` so the
@@ -573,7 +586,7 @@ class SqlStateStore:
                         parser=JsonModeParser(),
                         prompts=PromptSections(persona="You are helpful."),
                         safety=SafetyConfig(),
-                        model="gpt-4o",
+                        model="gpt-6-luna",
                         output_format=JSON_MODE_OUTPUT_FORMAT,
                     ),
                     state=state,
@@ -591,7 +604,7 @@ class SqlStateStore:
 
     Failure mode:
         Every public method wraps :class:`sqlalchemy.exc.SQLAlchemyError`
-        into :class:`fifty_agent_sdk.errors.StateStoreError` with
+        and connection failures into :class:`fifty_agent_sdk.errors.StateStoreError` with
         ``context["wrapped"]`` carrying the underlying class name. See
         the module docstring for the full contract.
     """
@@ -712,7 +725,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name.
+                SQLAlchemy or driver exception class name.
             UnicodeEncodeError: If ``session_id`` holds a surrogate code
                 point (not wrapped; measured on SQLite through aiosqlite,
                 Postgres not measured).
@@ -769,7 +782,7 @@ class SqlStateStore:
                     count=len(messages),
                 )
                 return messages
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(
                 exc, session_id=session_id, operation="get_messages"
             ) from exc
@@ -799,7 +812,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name (e.g.,
+                SQLAlchemy or driver exception class name (e.g.,
                 ``"IntegrityError"`` if a hypothetical race reached the
                 unique-constraint check).
             pydantic_core.PydanticSerializationError: If pydantic cannot
@@ -887,7 +900,7 @@ class SqlStateStore:
                 branch_id=active,
                 sequence=next_seq,
             )
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(exc, session_id=session_id, operation="append") from exc
 
     async def delete(self, session_id: str) -> None:
@@ -905,7 +918,7 @@ class SqlStateStore:
         Raises:
             fifty_agent_sdk.errors.StateStoreError: If the backend operation
                 fails. ``context["wrapped"]`` carries the underlying
-                SQLAlchemy exception class name.
+                SQLAlchemy or driver exception class name.
         """
         lock = await self._get_session_lock(session_id)
         try:
@@ -929,7 +942,7 @@ class SqlStateStore:
                 session_id=session_id,
                 existed=True,
             )
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(exc, session_id=session_id, operation="delete") from exc
 
     # --- Branching (BR-004) -------------------------------------------------
@@ -1109,17 +1122,20 @@ class SqlStateStore:
                         f"for active branch {active!r} of session {session_id!r}"
                     )
                 new_id = uuid.uuid4().hex
-                session.add(
-                    AgentBranch(
-                        session_id=session_id,
-                        branch_id=new_id,
-                        parent_branch_id=active,
-                        forked_from_sequence=from_sequence,
-                    )
+                branch = AgentBranch(
+                    session_id=session_id,
+                    branch_id=new_id,
+                    parent_branch_id=active,
+                    forked_from_sequence=from_sequence,
                 )
+                if session.get_bind().dialect.name != "postgresql":
+                    # SQLite's CURRENT_TIMESTAMP has one-second resolution, so
+                    # forks made within a second had no creation order (BR-035).
+                    branch.created_at = datetime.now(UTC)
+                session.add(branch)
             _log.debug("sql_state_store.fork", session_id=session_id, branch_id=new_id)
             return new_id
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(exc, session_id=session_id, operation="fork") from exc
 
     async def list_branches(self, session_id: str) -> list[BranchInfo]:
@@ -1158,7 +1174,7 @@ class SqlStateStore:
                             head_sequence=self._materialized_len(
                                 branch_map, own_counts, TRUNK_BRANCH_ID
                             ),
-                            created_at=parent.created_at,
+                            created_at=_as_utc(parent.created_at),
                             is_active=(active == TRUNK_BRANCH_ID),
                         )
                     ]
@@ -1168,7 +1184,7 @@ class SqlStateStore:
                         parent_branch_id=row.parent_branch_id,
                         forked_from_sequence=row.forked_from_sequence,
                         head_sequence=self._materialized_len(branch_map, own_counts, row.branch_id),
-                        created_at=row.created_at,
+                        created_at=_as_utc(row.created_at),
                         is_active=(row.branch_id == active),
                     )
                     for row in rows
@@ -1181,7 +1197,7 @@ class SqlStateStore:
                     )
                 )
                 return infos
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(
                 exc, session_id=session_id, operation="list_branches"
             ) from exc
@@ -1212,7 +1228,7 @@ class SqlStateStore:
                     )
                 parent.active_branch_id = branch_id
             _log.debug("sql_state_store.switch_branch", session_id=session_id, branch_id=branch_id)
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(
                 exc, session_id=session_id, operation="switch_branch"
             ) from exc
@@ -1225,8 +1241,12 @@ class SqlStateStore:
 
         The ``branch_id`` filter means only rows physically on the target
         branch are removed — a fork's inherited prefix (rows owned by ancestor
-        branches) is never touched. Idempotent; a no-op on an unknown session
-        or branch (the DELETE simply matches no rows).
+        branches) is never touched. Forks of the truncated branch keep their
+        own messages and the inherited ones that survive, and do not pick up
+        messages appended to the branch afterwards: their
+        ``forked_from_sequence`` is lowered to match (BR-031). ``sequence`` is
+        a position in the materialized history, not a stored ``sequence``
+        value. Idempotent; a no-op on an unknown session or branch.
         """
         lock = await self._get_session_lock(session_id)
         try:
@@ -1243,20 +1263,43 @@ class SqlStateStore:
                     if branch_id is not None
                     else (parent.active_branch_id or TRUNK_BRANCH_ID)
                 )
-                await session.execute(
-                    delete(AgentMessage).where(
-                        AgentMessage.session_id == session_id,
-                        AgentMessage.branch_id == target,
-                        AgentMessage.sequence > sequence,
-                    )
+                branch_map, _active = await self._load_branch_map(session, session_id)
+                if target not in branch_map:
+                    return
+                own_counts = await self._own_counts(session, session_id)
+                plan = plan_truncation(branch_map, own_counts, target, sequence)
+                own_rows = (
+                    AgentMessage.session_id == session_id,
+                    AgentMessage.branch_id == target,
                 )
+                if plan.keep_own < own_counts.get(target, 0):
+                    doomed = delete(AgentMessage).where(*own_rows)
+                    if plan.keep_own > 0:
+                        last_kept = await session.scalar(
+                            select(AgentMessage.sequence)
+                            .where(*own_rows)
+                            .order_by(AgentMessage.sequence.asc())
+                            .offset(plan.keep_own - 1)
+                            .limit(1)
+                        )
+                        doomed = doomed.where(AgentMessage.sequence > last_kept)
+                    await session.execute(doomed)
+                for bid, anchor in plan.anchors.items():
+                    await session.execute(
+                        update(AgentBranch)
+                        .where(
+                            AgentBranch.session_id == session_id,
+                            AgentBranch.branch_id == bid,
+                        )
+                        .values(forked_from_sequence=anchor)
+                    )
             _log.debug(
                 "sql_state_store.truncate_after",
                 session_id=session_id,
                 branch_id=target,
                 sequence=sequence,
             )
-        except SQLAlchemyError as exc:
+        except BACKEND_ERRORS as exc:
             raise _wrap_state_store_error(
                 exc, session_id=session_id, operation="truncate_after"
             ) from exc

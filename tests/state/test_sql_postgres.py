@@ -174,7 +174,7 @@ async def test_postgres_jsonb_column_is_queryable(
     async with engine.begin() as conn:
         await conn.execute(
             text(
-                "INSERT INTO agent_sessions (session_id, metadata) VALUES ('s1', :payload::jsonb)"
+                "INSERT INTO agent_sessions (session_id, metadata) VALUES ('s1', CAST(:payload AS JSONB))"
             ),
             {"payload": '{"tag": "alpha"}'},
         )

@@ -10,7 +10,7 @@ import json
 import sys
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from pytest_httpx import HTTPXMock
 
@@ -90,7 +90,7 @@ def _make_client(
     *,
     base_url: str = BASE_URL,
     model: str | None = None,
-    http_client: httpx.AsyncClient | None = None,
+    http_client: httpx2.AsyncClient | None = None,
 ) -> OpenAICompatibleClient:
     return OpenAICompatibleClient(
         api_key="test-key",
@@ -1139,7 +1139,7 @@ async def test_two_turn_native_no_400(httpx_mock: HTTPXMock) -> None:
 
 
 async def test_connection_error_maps_to_llm_error(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_exception(httpx.ConnectError("nope"))
+    httpx_mock.add_exception(httpx2.ConnectError("nope"))
     client = _make_client()
     with pytest.raises(LLMError) as exc:
         await client.complete(_basic_request())
@@ -1149,7 +1149,7 @@ async def test_connection_error_maps_to_llm_error(httpx_mock: HTTPXMock) -> None
 
 
 async def test_timeout_error_maps_to_llm_error(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_exception(httpx.TimeoutException("slow"))
+    httpx_mock.add_exception(httpx2.TimeoutException("slow"))
     client = _make_client()
     with pytest.raises(LLMError) as exc:
         await client.complete(_basic_request())
@@ -1323,7 +1323,7 @@ async def test_stream_request_body_marks_stream_true(httpx_mock: HTTPXMock) -> N
 
 
 async def test_stream_connection_error_during_open(httpx_mock: HTTPXMock) -> None:
-    httpx_mock.add_exception(httpx.ConnectError("nope"))
+    httpx_mock.add_exception(httpx2.ConnectError("nope"))
     client = _make_client()
     with pytest.raises(LLMError) as exc:
         async for _ in client.stream(_basic_request()):
@@ -1377,7 +1377,7 @@ async def test_aclose_is_idempotent() -> None:
 
 async def test_aclose_does_not_close_injected_http_client() -> None:
     """An injected ``http_client`` stays open after aclose() — the caller owns it."""
-    injected = httpx.AsyncClient()
+    injected = httpx2.AsyncClient()
     client = _make_client(http_client=injected)
     await client.aclose()
     assert not injected.is_closed
@@ -1400,3 +1400,19 @@ async def test_async_context_manager_closes_owned_client_on_exit() -> None:
 def test_client_satisfies_llmclient_protocol_at_runtime() -> None:
     client = OpenAICompatibleClient(api_key="x", base_url=BASE_URL, model="gpt-4o", max_retries=0)
     assert isinstance(client, LLMClient)
+
+
+async def test_a_legacy_httpx_client_still_works(httpx_mock: HTTPXMock) -> None:
+    """openai 3.x accepts an ``httpx.AsyncClient`` at runtime (MG-002)."""
+    httpx = pytest.importorskip("httpx")
+    httpx_mock.add_response(method="POST", url=ENDPOINT, json=_canonical_response())
+    httpx_mock.add_response(method="POST", url=ENDPOINT, text="upstream busy")
+    async with httpx.AsyncClient() as http:
+        client = OpenAICompatibleClient(
+            api_key="k", base_url=BASE_URL, model="gpt-4o", max_retries=0, http_client=http
+        )
+        request = ChatRequest(messages=[ChatMessage(role="user", content="hi")], model="gpt-4o")
+        assert (await client.complete(request)).message.content == "hello"
+        with pytest.raises(LLMError) as exc:
+            [chunk async for chunk in client.stream(request)]
+    assert exc.value.context["type"] == "NonStreamProviderBody"

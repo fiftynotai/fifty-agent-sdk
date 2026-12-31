@@ -24,6 +24,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from fifty_agent_sdk.llm.types import FinishReason
 from fifty_agent_sdk.tools.protocol import ToolResult
 
 
@@ -175,17 +176,18 @@ class ToolFailedEvent(_EventBase):
 
 
 class TokenEvent(_EventBase):
-    """A single streamed delta of the FINAL answer.
+    """A piece of the answer's text.
 
-    Only emitted when :class:`fifty_agent_sdk.loop.AgentLoop` was constructed with
-    ``stream=True`` AND the iteration's parse resolved to a
-    :class:`fifty_agent_sdk.parser.base.FinalAnswer`. Intermediate
-    thought/action chunks are never token-streamed (the parser requires
-    the full structured completion to disambiguate).
+    Only emitted when :class:`fifty_agent_sdk.loop.AgentLoop` was constructed
+    with ``stream=True``. Under ``ToolMode.NATIVE`` tokens are live, and may
+    also carry text the model writes before a tool call; in every other mode
+    they follow the parsed answer (FR-006; see
+    :mod:`fifty_agent_sdk.loop`, "Streaming semantics"). A final answer's
+    tokens join to :attr:`FinalEvent.text`.
 
     Attributes:
         event_type: Literal discriminator; always ``"token"``.
-        text: The streamed delta as produced by the upstream LLM. Empty
+        text: The text of this piece. Empty
             deltas are dropped by the loop and never reach consumers.
     """
 
@@ -221,11 +223,18 @@ class FinalEvent(_EventBase):
             parsers (and provider format detectors) rely on. The default
             of ``None`` keeps the model backward-compatible for callers
             that ignore the field.
+        finish_reason: Why the provider stopped writing this answer (BR-034).
+            ``"stop"`` is a complete answer. ``"length"``,
+            ``"content_filter"`` and ``"error"`` mean ``text`` is cut off or
+            filtered, and ``"in_progress"`` that a stream ended without
+            saying why, so ``text`` may be cut off too. ``None`` on the
+            safety-fallback paths, where no completion produced ``text``.
     """
 
     event_type: Literal["final"] = "final"
     text: str
     raw_completion: str | None = None
+    finish_reason: FinishReason | None = None
 
 
 class ErrorEvent(_EventBase):

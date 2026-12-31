@@ -80,7 +80,7 @@ async def main() -> None:
         registry=registry,
         prompts=PromptSections(persona="You are helpful."),
         safety=SafetyConfig(),
-        model="gpt-4o",
+        model="gpt-6-luna",
         tool_mode=ToolMode.JSON,
     )
 
@@ -118,7 +118,7 @@ how the model calls tools, set with one value: `AgentLoop(tool_mode=ToolMode.JSO
 | text parser | `JsonModeParser` | `ProseModeParser` | final-only: text without `tool_calls` is the answer |
 | output format | `JSON_MODE_OUTPUT_FORMAT` | `PROSE_MODE_OUTPUT_FORMAT` | none (plain-text final) |
 | tool-result role | `"assistant"` (`"user"` allowed) | same as JSON | always `"tool"`, paired by `tool_call_id` |
-| `stream=True` | allowed | allowed | rejected at construction |
+| `stream=True` | answer sent once parsed | answer sent once parsed | answer sent as the model writes it |
 
 `NATIVE` follows the openai-compatible function-calling protocol. a response with `tool_calls` is a tool turn, and any other text is the final answer, word for word. a text-shaped tool call (a json `{"action": "tool", ...}` envelope, a prose `Action:` block) is never run, so a `role="tool"` message always follows an assistant turn that carries its id. an empty response gets one retry with a native reminder; if that fails too, the run ends with a `ParserError` event and the error fallback answer. with an empty registry, `tools` is left out of the request.
 
@@ -131,7 +131,7 @@ AgentLoop(..., tool_mode=ToolMode.NATIVE, parser=JsonModeParser())
 # text tool call. Drop parser=; NATIVE supplies its own final-only text parser.
 ```
 
-omit `tool_mode` and the loop sends the same request bodies and system prompt as 1.7.0 (same keys, values and JSON types); since 1.11.0 the JSON the SDK writes for the model keeps non-ASCII text literal (see CHANGELOG), so this holds for runs where that JSON holds only code points U+0000-U+007E, in which the 64-level nesting check (see safety) refuses no text, in which no text that goes into a tool-result message holds a surrogate code point and every non-string tool result renders to the same json or `repr` text as in 1.10.1 (see tools), in which no text that goes into an assistant message's content, a tool call's name or a tool reply's name holds a surrogate code point (see llm), that do not dispatch a tool call while structlog passes the sdk's log keys to stdlib `logging` as a record's `extra` with debug enabled for the `fifty_agent_sdk.loop` logger (see CHANGELOG), in which no value the sdk escapes for a log line held, before the escape, a character that the stream structlog writes that line to cannot encode (see CHANGELOG), and that do not end on an llm or parser error, which since 1.11.0 end with `error_fallback_message`. on those runs the one event-level change is `ThoughtEvent.text` on native tool turns, which can now be non-empty (see CHANGELOG). `parser=` is required, `tool_message_role` defaults to `"tool"`, and `SafetyConfig(native_tools_enabled=True)` declares tools natively without changing the parser. that flag still works and is not deprecated, but on its own it leaves a text tool call dispatchable. to migrate, drop `parser=`, `output_format=` and `native_tools_enabled`, and pass `tool_mode=ToolMode.NATIVE`. the final answer is then plain text in `FinalEvent.text`, not a json envelope.
+omit `tool_mode` and the loop sends the same request bodies and system prompt as 1.7.0 (same keys, values and JSON types), apart from the changes 2.0.0 makes (see CHANGELOG); since 1.11.0 the JSON the SDK writes for the model keeps non-ASCII text literal (see CHANGELOG), so this holds for runs where that JSON holds only code points U+0000-U+007E, in which the 64-level nesting check (see safety) refuses no text, in which no text that goes into a tool-result message holds a surrogate code point and every non-string tool result renders to the same json or `repr` text as in 1.10.1 (see tools), in which no text that goes into an assistant message's content, a tool call's name or a tool reply's name holds a surrogate code point (see llm), that do not dispatch a tool call while structlog passes the sdk's log keys to stdlib `logging` as a record's `extra` with debug enabled for the `fifty_agent_sdk.loop` logger (see CHANGELOG), in which no value the sdk escapes for a log line held, before the escape, a character that the stream structlog writes that line to cannot encode (see CHANGELOG), and that do not end on an llm or parser error, which since 1.11.0 end with `error_fallback_message`. on those runs the one event-level change before 2.0.0 is `ThoughtEvent.text` on native tool turns, which can now be non-empty (see CHANGELOG). `parser=` is required, `tool_message_role` defaults to `"tool"`, and `SafetyConfig(native_tools_enabled=True)` declares tools natively without changing the parser. that flag still works and is not deprecated, but on its own it leaves a text tool call dispatchable. to migrate, drop `parser=`, `output_format=` and `native_tools_enabled`, and pass `tool_mode=ToolMode.NATIVE`. the final answer is then plain text in `FinalEvent.text`, not a json envelope.
 
 ### skills
 
@@ -188,22 +188,28 @@ registry.register(skills.load_tool())
 prompts = PromptSections(persona="...", skills=skills.render_catalog())
 ```
 
-without `skills` (or with an empty `SkillSet`), the loop sends the same request bodies (same keys, values and JSON types), the same system prompt and the same event stream as 1.11.0 (timestamps and minted ids aside).
+without `skills` (or with an empty `SkillSet`), the loop sends the same request bodies (same keys, values and JSON types), the same system prompt and the same event stream as 1.11.0 (timestamps and minted ids aside, and apart from the changes 2.0.0 makes, see CHANGELOG).
 
 ### llm
 
-the llm client. a protocol plus an openai-compatible adapter, so the loop talks to any chat-completions endpoint by changing one base_url. a `max_tokens` cap is sent as `max_completion_tokens` for gpt-5.x and o-series models, which reject `max_tokens`; `max_tokens_param=` overrides that choice per client.
+the llm client. a protocol plus two adapters:
+
+- `OpenAICompatibleClient` talks to any chat-completions endpoint by changing one base_url. a `max_tokens` cap is sent as `max_completion_tokens` for gpt-5 to gpt-19, o1, o3 and o4 models, which reject `max_tokens`; `max_tokens_param=` overrides that choice per client.
+- `OpenAIResponsesClient` talks to openai's responses api. use it for openai's own models when they call tools: from gpt-5.4 on, chat completions takes tools only with `reasoning_effort="none"`, and some gpt-6 models take none at all. it asks openai to store nothing, and sends the model's encrypted reasoning back between the steps of a run, so set `tool_mode=ToolMode.NATIVE` and nothing else changes. that reasoning is never written to a state store.
+
+both take an optional `http_client`, typed as `httpx2.AsyncClient`; an `httpx.AsyncClient` still works while `openai` accepts it.
 
 since 1.11.0, `OpenAICompatibleClient` writes each surrogate code point (U+D800-U+DFFF), which utf-8 cannot encode, as its six-character `\udXXX` escape in an assistant message's content, a tool call's name and a tool reply's name when it sends a request. that text is the model's own (its answer echoed back, a tool name) or an assistant message you pass in. before, the request was not sent and the run ended with a raw `UnicodeEncodeError` and no `FinalEvent` (measured on openai 2.43.0 and 2.54.0). the loop's `tool_invoked` debug log line writes a tool name with the same escape: under structlog's default configuration it printed the name to stdout as it was (unless the name holds a space, tab, `=`, a quote or a line break, which it writes with `repr`), and on a strict utf-8 stdout (a file or a terminal) it raised there, before the request (measured with structlog 26.1.0). text without a surrogate code point is sent as before. apart from that log line, the client's escape is only in the request, and the model cannot tell it from the same six characters typed: events, `ChatResponse` and the messages the runner passes to its state store keep the model's text (`SqlStateStore` and `RedisStateStore` store such text with the same escape; see state). user and system messages are sent as they are, so a surrogate code point in one still raises `UnicodeEncodeError` before anything is sent.
 
-for reasoning models, `AgentLoop(reasoning_effort="medium")` sets `reasoning_effort` on every request the loop builds, including retries, re-asks, native and streamed turns. it is sent for any model name, with no filtering, so a provider that rejects it fails the run loudly on the first call. the string `"none"` is a level and is sent; `None`, the default, leaves it out. `AgentLoop(temperature=...)` works the same way: omit it and the loop keeps sending `0.0`, pass a number to send that, or pass `None` to leave `temperature` out of every request. `None` means leave it out, not use the default. the loop never couples the two, so if your model rejects `temperature` alongside `reasoning_effort` (openai documents this for gpt-5.1; the sdk has not verified it), set `temperature=None` yourself:
+for reasoning models, `AgentLoop(reasoning_effort="medium")` sets `reasoning_effort` on every request the loop builds, including retries, re-asks, native and streamed turns. it is sent for any model name, with no filtering, so a provider that rejects it fails the run loudly on the first call. the string `"none"` is a level and is sent; `None`, the default, leaves it out. `AgentLoop(temperature=...)` works the same way: omit it and the loop keeps sending `0.0` (left out for gpt-6 to gpt-19, and by `OpenAIResponsesClient` for gpt-5 to gpt-19, o1, o3 and o4, because they may reject it), pass a number to send that, or pass `None` to leave `temperature` out of every request. `None` means leave it out, not use the default. the loop never couples the two, so if your model rejects `temperature` alongside `reasoning_effort` (openai documents this for gpt-5.1; the sdk has not verified it), set `temperature=None` yourself:
 
 ```python
 loop = AgentLoop(
     ...,
-    model="gpt-5.1",
+    llm=OpenAIResponsesClient(api_key="sk-..."),
+    model="gpt-6.2-sol",
+    tool_mode=ToolMode.NATIVE,
     reasoning_effort="medium",
-    temperature=None,
 )
 ```
 
@@ -242,6 +248,10 @@ it is read-only, for correctness and not for style. `run()` appends the user mes
 ### streaming
 
 a typed event stream the caller consumes while the loop runs. each step in the run surfaces as an event instead of waiting for a final blob.
+
+with `AgentLoop(stream=True)` the answer also arrives as `TokenEvent`s. under `ToolMode.NATIVE` they are live, sent as the model writes them, and can include text the model writes before a tool call. under `JSON` and `PROSE` the model writes an envelope around its answer, so the tokens come once the answer is parsed, and never hold envelope text.
+
+`FinalEvent.finish_reason` says why the model stopped: `"stop"` is a complete answer, `"length"` one cut off by the token cap, `"content_filter"` one that was filtered. token usage reaches the `on_llm_call` hook on streamed turns too; pass `OpenAICompatibleClient(stream_usage=False)` for a server that rejects `stream_options`.
 
 ### safety
 
@@ -312,7 +322,7 @@ when a hook fails:
 Interventions(before_tool=normalise_dates, before_tool_fallback=BeforeToolFallback.ALLOW)
 ```
 
-`after_tool` cannot replace or remove observation text, change `is_error` or `output`, or change an event. `before_tool` cannot rename a tool; deny instead. to screen mcp `isError` text, use `on_tool_error` (see mcp). a note or denial is part of that call's observation for the rest of the run and is never persisted: the next turn sees only the final answer. hooks may be sync or async and are awaited inline, one at a time even within a batch, so keep them fast: a call's own event reaches you before its `after_tool` runs, but later events wait for it. there is no hook that rewrites the llm request; wrap the `LLMClient` instead. without `interventions`, the loop sends the same request bodies (same keys, values and JSON types) and emits the same event stream as 1.9.0 (timestamps and minted ids aside); since 1.11.0 the JSON the SDK writes for the model keeps non-ASCII text literal (see CHANGELOG), so this holds for runs where that JSON holds only code points U+0000-U+007E, in which the 64-level nesting check (see safety) refuses no text, in which no text that goes into a tool-result message holds a surrogate code point and every non-string tool result renders to the same json or `repr` text as in 1.10.1 (see tools), in which no text that goes into an assistant message's content, a tool call's name or a tool reply's name holds a surrogate code point (see llm), that do not dispatch a tool call while structlog passes the sdk's log keys to stdlib `logging` as a record's `extra` with debug enabled for the `fifty_agent_sdk.loop` logger (see CHANGELOG), in which no value the sdk escapes for a log line held, before the escape, a character that the stream structlog writes that line to cannot encode (see CHANGELOG), and that do not end on an llm or parser error, which since 1.11.0 end with `error_fallback_message` (see CHANGELOG).
+`after_tool` cannot replace or remove observation text, change `is_error` or `output`, or change an event. `before_tool` cannot rename a tool; deny instead. to screen mcp `isError` text, use `on_tool_error` (see mcp). a note or denial is part of that call's observation for the rest of the run and is never persisted: the next turn sees only the final answer. hooks may be sync or async and are awaited inline, one at a time even within a batch, so keep them fast: a call's own event reaches you before its `after_tool` runs, but later events wait for it. there is no hook that rewrites the llm request; wrap the `LLMClient` instead. without `interventions`, the loop sends the same request bodies (same keys, values and JSON types) and emits the same event stream as 1.9.0 (timestamps and minted ids aside, and apart from the changes 2.0.0 makes, see CHANGELOG); since 1.11.0 the JSON the SDK writes for the model keeps non-ASCII text literal (see CHANGELOG), so this holds for runs where that JSON holds only code points U+0000-U+007E, in which the 64-level nesting check (see safety) refuses no text, in which no text that goes into a tool-result message holds a surrogate code point and every non-string tool result renders to the same json or `repr` text as in 1.10.1 (see tools), in which no text that goes into an assistant message's content, a tool call's name or a tool reply's name holds a surrogate code point (see llm), that do not dispatch a tool call while structlog passes the sdk's log keys to stdlib `logging` as a record's `extra` with debug enabled for the `fifty_agent_sdk.loop` logger (see CHANGELOG), in which no value the sdk escapes for a log line held, before the escape, a character that the stream structlog writes that line to cannot encode (see CHANGELOG), and that do not end on an llm or parser error, which since 1.11.0 end with `error_fallback_message` (see CHANGELOG).
 
 ### mcp
 

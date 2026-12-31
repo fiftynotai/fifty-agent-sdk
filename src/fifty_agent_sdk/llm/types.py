@@ -67,6 +67,11 @@ class ChatMessage(BaseModel):
             ``role="tool"`` reply (keyed by ``tool_call_id``) pairs correctly.
             An assistant turn carrying only tool calls may have
             ``content=""``.
+        provider_items: The provider's own form of an assistant turn, for a
+            client that must send it back unchanged: OpenAI's reasoning items
+            (FR-005). The loop copies it onto the turn it replays, so it lasts
+            for one run. It is left out of ``model_dump`` output, so no state
+            store saves it, and other clients ignore it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -76,6 +81,7 @@ class ChatMessage(BaseModel):
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] | None = None
+    provider_items: list[dict[str, Any]] | None = Field(default=None, exclude=True, repr=False)
 
 
 class ToolCall(BaseModel):
@@ -159,10 +165,14 @@ class ChatRequest(BaseModel):
             family) that reject a non-default temperature. The default is
             ``0.0`` (NOT ``None``) so existing callers' wire behavior is
             unchanged: the key is sent unless explicitly set to ``None``.
+            One exception (BR-036): when the caller did not set it,
+            ``OpenAICompatibleClient`` leaves the key out for GPT-6 to GPT-19
+            models, and ``OpenAIResponsesClient`` for GPT-5 to GPT-19,
+            ``o1``, ``o3`` and ``o4`` models, because they may reject it.
         max_tokens: Optional cap on completion tokens. Must be ``>= 1`` if set.
             :class:`~fifty_agent_sdk.llm.openai_compat.OpenAICompatibleClient`
-            sends it as ``max_completion_tokens`` for models that reject
-            ``max_tokens`` (see its ``max_tokens_param`` option).
+            sends it as ``max_completion_tokens`` for GPT-5 to GPT-19,
+            ``o1``, ``o3`` and ``o4`` models (see its ``max_tokens_param`` option).
         response_format: Optional provider-format hint. Common values are
             ``{"type": "json_object"}`` or ``{"type": "text"}``. Adapters
             pass this through verbatim where supported.
@@ -186,7 +196,8 @@ class ChatRequest(BaseModel):
             ``"medium"``, ``"high"`` or ``"xhigh"``. Which levels a model
             accepts is up to the provider. ``None`` (the default) omits it:
             the adapter adds no key, so the request body has the same keys,
-            values and JSON types as in 1.8.0. The STRING ``"none"`` is a
+            values and JSON types as in 1.8.0, apart from the changes
+            2.0.0 makes (see the CHANGELOG). The STRING ``"none"`` is a
             real provider level and IS sent.
             When set, :class:`~fifty_agent_sdk.llm.openai_compat.
             OpenAICompatibleClient` sends it verbatim as a top-level

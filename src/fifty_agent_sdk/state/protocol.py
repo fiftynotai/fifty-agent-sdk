@@ -95,8 +95,9 @@ class BranchInfo:
             opaque generated id for forks).
         parent_branch_id: The branch this one was forked from, or ``None``
             for the trunk.
-        forked_from_sequence: The sequence in the parent's materialized
-            history at which this branch diverged, or ``None`` for the trunk.
+        forked_from_sequence: How many messages of the parent's materialized
+            history this branch inherits, or ``None`` for the trunk.
+            Truncating an ancestor can lower it.
         head_sequence: The sequence of this branch's most recent message in
             its materialized history (equal to ``forked_from_sequence`` for a
             freshly-forked branch with no own messages yet; ``0`` for an empty
@@ -264,6 +265,10 @@ class StateStore(Protocol):
         branch's fork point removes all of that branch's own messages but
         leaves the inherited prefix intact — to shorten shared history,
         truncate the branch that owns it.
+
+        A branch forked from a truncated one keeps what it still inherits and
+        all of its own messages, and must not pick up messages appended to the
+        parent later: lower its ``forked_from_sequence`` to match (BR-031).
 
         Idempotent. A no-op on an unknown session or unknown ``branch_id``.
 
