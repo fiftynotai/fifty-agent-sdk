@@ -143,7 +143,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Sized
+from collections.abc import AsyncGenerator, AsyncIterator, Sized
 from datetime import UTC, datetime
 from typing import Any, Final
 from uuid import uuid4
@@ -522,7 +522,7 @@ class AgentRunner:
             "result_summary": result_summary,
         }
 
-    async def run(self, session_id: str, user_message: str) -> AsyncIterator[AgentEvent]:
+    async def run(self, session_id: str, user_message: str) -> AsyncGenerator[AgentEvent]:
         """Drive a single conversational turn for ``session_id``.
 
         Algorithm (full edge-case detail in the module docstring):

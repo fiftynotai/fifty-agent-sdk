@@ -375,6 +375,7 @@ from fifty_agent_sdk.streaming import (
     ToolStartedEvent,
 )
 from fifty_agent_sdk.tool_mode import ToolMode, _resolve_tool_mode
+from fifty_agent_sdk.tools.context import ToolCallContext, serving_tool_call
 from fifty_agent_sdk.tools.protocol import Tool, ToolResult
 from fifty_agent_sdk.tools.registry import Registry
 
@@ -1153,6 +1154,16 @@ class AgentLoop:
             return self._skill_registry
         return self._registry
 
+    async def _dispatch(
+        self, tool_name: str, args: dict[str, Any], *, call_id: str, session_id: str | None
+    ) -> ToolResult:
+        """Invoke one tool call, which can read its ids meanwhile (FR-007)."""
+        call = ToolCallContext(session_id=session_id, call_id=call_id, tool_name=tool_name)
+        with serving_tool_call(call):
+            return await self._registry_for(tool_name).invoke(
+                tool_name, dict(args), timeout=self._safety.tool_timeout_seconds
+            )
+
     def _build_request(self, messages: list[ChatMessage]) -> ChatRequest:
         """Wrap the working message list in a :class:`ChatRequest` for this loop's model.
 
@@ -1198,7 +1209,7 @@ class AgentLoop:
 
     async def run(
         self, messages: list[ChatMessage], *, session_id: str | None = None
-    ) -> AsyncIterator[AgentEvent]:
+    ) -> AsyncGenerator[AgentEvent]:
         """Drive a single ReACT run.
 
         Yields events as they happen. Always terminates with a
@@ -1718,10 +1729,8 @@ class AgentLoop:
                     if call_denial is not None:
                         return _DeniedCall(call_denial)
                     async with _sem:
-                        return await self._registry_for(tc.name).invoke(
-                            tc.name,
-                            dict(call_args),
-                            timeout=self._safety.tool_timeout_seconds,
+                        return await self._dispatch(
+                            tc.name, call_args, call_id=cid, session_id=session_id
                         )
 
                 raw_results = await asyncio.gather(
@@ -2058,10 +2067,8 @@ class AgentLoop:
             )
 
             try:
-                tool_result = await self._registry_for(tool_name).invoke(
-                    tool_name,
-                    dict(dispatch_args),
-                    timeout=self._safety.tool_timeout_seconds,
+                tool_result = await self._dispatch(
+                    tool_name, dispatch_args, call_id=call_id, session_id=session_id
                 )
             except ToolNotFound as exc:
                 yield self._make_event(

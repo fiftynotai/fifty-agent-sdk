@@ -7,8 +7,9 @@ are exactly three:
 1. Name lookup (:meth:`Registry.get`).
 2. Timeout enforcement (:meth:`Registry.invoke` runs the call under
    :func:`asyncio.timeout`).
-3. Exception classification: not-found and timeout escape as exceptions;
-   ordinary tool exceptions become :class:`ToolResult` with ``is_error=True``;
+3. Exception classification: not-found and that timeout escape as exceptions;
+   ordinary tool exceptions, a ``TimeoutError`` of the tool's own included,
+   become :class:`ToolResult` with ``is_error=True``;
    :class:`BaseException` and :class:`AgentSdkError` propagate untouched.
 """
 
@@ -121,8 +122,10 @@ class Registry:
         - **Unknown name** -> :class:`ToolNotFound` raises. This is a caller
           bug (the LLM hallucinated a tool, the registry was wired wrong); it
           should never be swallowed.
-        - **Timeout** -> :class:`ToolTimeout` raises. The loop in BR-006 will
-          catch this and decide whether to retry or abort.
+        - **Timeout** -> :class:`ToolTimeout` raises when ``timeout`` ran out.
+          The loop in BR-006 will catch this and decide whether to retry or
+          abort. A ``TimeoutError`` raised inside the tool before that is a
+          tool failure like any other (BR-037).
         - **Tool raises Exception** -> a :class:`ToolResult` with
           ``is_error=True`` is returned. The LLM sees the failure as data and
           can choose to retry with different args or pick a different tool.
@@ -151,6 +154,7 @@ class Registry:
         """
         tool = self.get(name)  # raises ToolNotFound
         coro = tool.invoke(args)
+        limit: asyncio.Timeout | None = None
         try:
             if timeout is None:
                 return await coro
@@ -162,11 +166,16 @@ class Registry:
             # (Task.__step -> Handle._run), bypassing this frame's `except`
             # and any caller's handler, so it cannot be classified here.
             # Running inline keeps propagation identical across 3.11-3.13. (BR-002)
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as limit:
                 return await coro
         except TimeoutError as e:
             # asyncio.timeout raises builtins.TimeoutError on expiry
-            # (asyncio.TimeoutError is aliased to it in Python 3.11+).
+            # (asyncio.TimeoutError is aliased to it in Python 3.11+). So do a
+            # tool's own `asyncio.timeout`, a socket and many clients; only
+            # `expired()` tells them apart (BR-037).
+            if limit is None or not limit.expired():
+                reason = str(e) or "a time limit inside the tool ran out"
+                return ToolResult(output=None, is_error=True, error=f"{type(e).__name__}: {reason}")
             raise ToolTimeout(
                 f"Tool '{name}' exceeded timeout of {timeout}s",
                 context={"name": name, "timeout": timeout},

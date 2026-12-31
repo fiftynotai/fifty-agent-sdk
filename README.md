@@ -107,6 +107,20 @@ the registry of functions the agent can call. each tool is a side-effecting acti
 
 a tool's result reaches the model as text: a string as it is, and anything else as json (non-ascii text kept literal), or as its `repr` when json cannot encode it. since 1.11.0 a result nested deeper than `json.dumps` reaches (`repr` is not tried for it), or one whose `repr` raises, is sent as the fixed sentence "The tool's output could not be converted to text, so it is not shown." with the warning `tool_output_not_rendered`, which carries the call and run ids and type names, never the value or the exception text, and the run continues. also since 1.11.0, a surrogate code point (U+D800-U+DFFF) in that text, which utf-8 cannot encode, is sent as its six-character `\udXXX` escape, the spelling json uses, which the model cannot tell from the same six characters typed, and so is one in an error text, an `after_tool` note or a denial reason; other text is unchanged. events still carry the tool's own value and text.
 
+a tool gets only the model's arguments. when it also needs to know which call it is serving, say to match a request it sends to a browser with that call's events, it asks `current_tool_call()`:
+
+```python
+@tool()
+async def open_page(url: str) -> str:
+    """Open a page in the user's browser."""
+    call = current_tool_call()  # session_id, call_id, tool_name
+    return await browser.request(call.call_id, "open", url)
+```
+
+`call_id` is the one on the call's `ToolStartedEvent` and on the event that ends it, also when several tools run at once. `session_id` is `None` when you call `AgentLoop.run` yourself without one, and outside a tool the function returns `None`. it works in `asyncio.to_thread` too, and a background task the tool starts keeps the context after the call has ended.
+
+`SafetyConfig.tool_timeout_seconds` limits each call. when it runs out, the model reads that the tool exceeded its timeout; a `TimeoutError` of the tool's own is an ordinary tool error, with the tool's message.
+
 ### tool modes
 
 how the model calls tools, set with one value: `AgentLoop(tool_mode=ToolMode.JSON | ToolMode.PROSE | ToolMode.NATIVE)`. the mode sets the parser, the output format, the role tool results go back in, how tools are declared, and the retry reminder, all together. switching protocol means changing one value.
@@ -252,6 +266,62 @@ a typed event stream the caller consumes while the loop runs. each step in the r
 with `AgentLoop(stream=True)` the answer also arrives as `TokenEvent`s. under `ToolMode.NATIVE` they are live, sent as the model writes them, and can include text the model writes before a tool call. under `JSON` and `PROSE` the model writes an envelope around its answer, so the tokens come once the answer is parsed, and never hold envelope text.
 
 `FinalEvent.finish_reason` says why the model stopped: `"stop"` is a complete answer, `"length"` one cut off by the token cap, `"content_filter"` one that was filtered. token usage reaches the `on_llm_call` hook on streamed turns too; pass `OpenAICompatibleClient(stream_usage=False)` for a server that rejects `stream_options`.
+
+openai can send a model's refusal in a field of its own, `refusal`. both clients pass it on as the answer's text with `finish_reason="content_filter"` (`"length"` when it was cut off), so under `ToolMode.NATIVE` the run ends with the refusal. under `JSON` and `PROSE` a refusal is not the envelope the parser expects: it takes the parser retry (on by default), and if that fails too, the run ends with a `ParserError` event and the error fallback answer.
+
+### interrupting a run
+
+to stop a run, cancel the task that reads its events. if that task is waiting for the next event, the model's stream is closed, a waiting tool is cancelled, and the sdk leaves no task behind. a tool that was cancelled may already have acted.
+
+if your own loop body is what waits, the run does not notice the cancellation, and its model stream can stay open until python collects it. keep that body free of `await`, or read the events inside `async with contextlib.aclosing(runner.run(...)) as events:`.
+
+what the next run knows is what the state store holds:
+
+- the user's message is saved when the run starts, the answer only once you have read the event stream to its end. do slow work such as playing audio after the loop, not inside it: a run cancelled at its `FinalEvent` loses the answer.
+- tool calls and their results are never saved. after an interrupted run, the model does not know what was already done.
+- run one run at a time on a session. the sdk does not stop a second one, and their messages interleave, so wait for the cancelled one to end before you start the next.
+
+so write down what happened. here the tool notes what it did, and the host saves that with the text the user got (it arrives as `TokenEvent`s with `AgentLoop(stream=True)`):
+
+```python
+import asyncio
+
+from fifty_agent_sdk import ChatMessage, TokenEvent, current_tool_call, tool
+
+done: dict[str | None, list[str]] = {}  # session id -> what its tools did in this run
+
+
+@tool()
+async def set_light(room: str, on: bool) -> str:
+    """Switch a room's light on or off."""
+    await lights.set(room, on)
+    if call := current_tool_call():
+        done.setdefault(call.session_id, []).append(f"{room} light {'on' if on else 'off'}")
+    return "ok"
+
+
+async def read_run(session_id: str, message: str, said: list[str]) -> None:
+    async for event in runner.run(session_id, message):
+        if isinstance(event, TokenEvent):
+            said.append(event.text)
+
+
+registry.register(set_light)
+done["s1"] = []
+said: list[str] = []
+turn = asyncio.create_task(read_run("s1", "turn on the hall light, then tell me a story", said))
+
+await interrupted.wait()  # your own signal: a stop button, or the user speaks
+turn.cancel()
+await asyncio.wait([turn])
+
+history = await runner.state.get_messages("s1")
+if history and history[-1].role == "user":  # no answer was saved
+    note = f"[interrupted. done: {done['s1']}. said: {''.join(said)!r}]"
+    await runner.state.append("s1", ChatMessage(role="assistant", content=note))
+```
+
+let the tool do the noting, not your event loop: when the model calls several tools at once, their results arrive as events only after all of them have ended. an answer that was read to its end is saved whole, even if the user heard only half of it; say so in the next user message, or append a note as above if your model's chat template takes two assistant messages in a row.
 
 ### safety
 
