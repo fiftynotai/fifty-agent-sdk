@@ -279,6 +279,8 @@ loop = AgentLoop(..., stream=True, tool_mode=ToolMode.NATIVE, speak_after=["set_
 
 name the tools after which the model should answer. once a step has called only such tools and all of them succeeded, the next request does not allow tool calls (`tool_choice="none"`), so its phrases go out while the model is still writing. a request that offers no tools is spoken early too, unless `require_tool_before_final` could still reject the answer. both need `ToolMode.NATIVE` and `stream=True`. in every other case the phrases come together once the answer is complete: a direct answer while tools are on offer, an answer after a tool that failed or is not named, json and prose modes, and `stream=False`.
 
+an incomplete answer is not spoken to its end. when `FinalEvent.finish_reason` is `"length"`, `"content_filter"`, `"error"` or `"in_progress"` (the stream was dropped), the phrases already sent stand and the rest is held back, which is everything if they were waiting for the complete answer. `FinalEvent.text` still has all of it. check `finish_reason` if the listener should hear something instead. under `ToolMode.NATIVE` that includes a refusal in openai's `refusal` field, which comes as `"content_filter"` (`"length"` when it was cut off).
+
 [`examples/live_speech.py`](https://github.com/fiftynotai/fifty-agent-sdk/blob/main/examples/live_speech.py) is a spoken conversation that can be interrupted, on fakes and without a network. [`examples/live_speech.md`](https://github.com/fiftynotai/fifty-agent-sdk/blob/main/examples/live_speech.md) lists what a host has to provide.
 
 ### interrupting a run

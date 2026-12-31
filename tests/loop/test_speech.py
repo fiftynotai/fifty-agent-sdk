@@ -31,12 +31,14 @@ from fifty_agent_sdk import (
 )
 from fifty_agent_sdk._phrases import Phrases
 from fifty_agent_sdk.errors import LLMError
-from fifty_agent_sdk.llm.types import ChatMessage, ChatRequest, ChatResponse
+from fifty_agent_sdk.llm.types import ChatMessage, ChatRequest, ChatResponse, FinishReason
 
 from .conftest import FakeTool, make_multi_tool_response, make_response, make_stream_chunks
 
 USER = [ChatMessage(role="user", content="q")]
 ANSWER = ["Here they", " are. ", "Pick", " one."]
+CUT = ["Here they are. ", "The total", " is AED"]
+INCOMPLETE: list[FinishReason] = ["length", "content_filter", "error", "in_progress"]
 
 
 class _Gated:
@@ -62,7 +64,7 @@ class _Gated:
                 yield item
 
 
-def _loop(model: _Gated, *tools: FakeTool, **kwargs: Any) -> AgentLoop:
+def _loop(model: Any, *tools: FakeTool, **kwargs: Any) -> AgentLoop:
     registry = Registry()
     for each in tools:
         registry.register(each)
@@ -251,6 +253,14 @@ async def test_a_tool_call_the_provider_sends_anyway_is_not_run() -> None:
     assert isinstance(events[-1], FinalEvent)
 
 
+async def test_a_tool_call_in_the_same_chunk_as_the_first_phrase_is_not_run() -> None:
+    show = FakeTool("show")
+    model = _Gated(_calls("show"), _calls("show", text="Here they are. Pick one."))
+    events = [e async for e in _loop(model, show).run(USER)]
+    assert show.call_count == 1
+    assert _spoken(events) == ["Here they are. ", "Pick one."]
+
+
 @pytest.mark.parametrize("mode", [ToolMode.JSON, ToolMode.PROSE])
 async def test_the_text_modes_speak_the_parsed_answer_only(mode: ToolMode) -> None:
     raw = (
@@ -269,6 +279,99 @@ async def test_without_streaming_the_answer_is_spoken_at_the_end() -> None:
     events = [e async for e in _loop(model, FakeTool("show"), stream=False).run(USER)]
     assert _spoken(events) == ["Hi. ", "There."]
     assert [r.tool_choice for r in model.requests] == ["auto", "auto"]
+
+
+def _ending(reason: FinishReason, parts: list[str] = CUT) -> list[Any]:
+    """An answer whose reason comes in an empty last chunk.
+
+    With ``"in_progress"`` that chunk never comes: the stream was dropped.
+    """
+    chunks = [make_response(part, "in_progress") for part in parts]
+    return chunks if reason == "in_progress" else [*chunks, make_response("", reason)]
+
+
+async def _run(
+    loop: AgentLoop, reason: FinishReason, text: str = "".join(CUT), *, streamed: bool = True
+) -> list[str]:
+    """What was spoken. Text, tokens, status and warning do not depend on that."""
+    with capture_logs() as logs:
+        events = [e async for e in loop.run(USER)]
+    final = events[-1]
+    assert isinstance(final, FinalEvent)
+    assert (final.text, final.finish_reason) == (text, reason)
+    tokens = [e.text for e in events if isinstance(e, TokenEvent)]
+    assert "".join(tokens) == (text if streamed else "")
+    assert not any(isinstance(e, ErrorEvent) for e in events)
+    warned = [e["finish_reason"] for e in logs if e["event"] == "final_answer_incomplete"]
+    assert warned == ([reason] if reason in INCOMPLETE else [])
+    return _spoken(events)
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE)
+async def test_an_incomplete_answer_that_waited_is_not_spoken(reason: FinishReason) -> None:
+    loop = _loop(_Gated(_ending(reason)), FakeTool("show"))
+    assert await _run(loop, reason) == []
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE)
+async def test_an_incomplete_answer_ends_with_the_phrases_already_sent(
+    reason: FinishReason,
+) -> None:
+    loop = _loop(_Gated(_calls("show"), _ending(reason)), FakeTool("show"))
+    assert await _run(loop, reason) == ["Here they are. "]
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE)
+async def test_an_incomplete_first_phrase_is_not_spoken(reason: FinishReason) -> None:
+    loop = _loop(_Gated(_ending(reason, CUT[1:])), speak_after=())
+    assert await _run(loop, reason, "The total is AED") == []
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE[:3])
+async def test_nothing_in_the_chunk_with_an_incomplete_reason_is_spoken(
+    reason: FinishReason,
+) -> None:
+    last = make_response("The total is AED 40. And", reason)
+    chunks = [make_response("Here they are. ", "in_progress"), last]
+    loop = _loop(_Gated(_calls("show"), chunks), FakeTool("show"))
+    text = "Here they are. The total is AED 40. And"
+    assert await _run(loop, reason, text) == ["Here they are. "]
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE[:3])
+async def test_a_phrase_held_back_does_not_let_a_stray_tool_call_run(reason: FinishReason) -> None:
+    show = FakeTool("show")
+    [last] = _calls("show", text="Here they are. ")
+    model = _Gated(_calls("show"), [last.model_copy(update={"finish_reason": reason})])
+    assert await _run(_loop(model, show), reason, "Here they are. ") == []
+    assert show.call_count == 1
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE)
+@pytest.mark.parametrize("mode", [ToolMode.JSON, ToolMode.PROSE])
+async def test_an_incomplete_answer_is_not_spoken_in_the_text_modes(
+    mode: ToolMode, reason: FinishReason
+) -> None:
+    raw = (
+        '{"thought": "t", "action": "final", "answer": "Hi. There"}'
+        if mode is ToolMode.JSON
+        else "Thought: t\nFinal Answer: Hi. There"
+    )
+    loop = _loop(_Gated(_ending(reason, [raw])), FakeTool("show"), tool_mode=mode)
+    assert await _run(loop, reason, "Hi. There") == []
+
+
+@pytest.mark.parametrize("reason", INCOMPLETE)
+async def test_an_incomplete_answer_is_not_spoken_without_streaming(reason: FinishReason) -> None:
+    loop = _loop(_Gated([make_response("".join(CUT), reason)]), FakeTool("show"), stream=False)
+    assert await _run(loop, reason, streamed=False) == []
+
+
+@pytest.mark.parametrize("after_a_tool", [True, False])
+async def test_a_complete_answer_is_spoken_to_its_end(after_a_tool: bool) -> None:
+    turns = [_calls("show")] if after_a_tool else []
+    loop = _loop(_Gated(*turns, _ending("stop")), FakeTool("show"))
+    assert await _run(loop, "stop") == ["Here they are. ", "The total is AED"]
 
 
 async def test_an_error_text_is_not_speech() -> None:
@@ -362,7 +465,7 @@ class _Server(httpx2.AsyncByteStream):
             yield f"{head}data: {json.dumps(event)}\n\n".encode()
 
 
-def _chat_events() -> list[list[dict[str, Any]]]:
+def _chat_events(reason: str = "stop") -> list[list[dict[str, Any]]]:
     def chunk(delta: dict[str, Any], reason: str | None = None) -> dict[str, Any]:
         choice = {"index": 0, "delta": delta, "finish_reason": reason}
         kind = "chat.completion.chunk"
@@ -372,51 +475,71 @@ def _chat_events() -> list[list[dict[str, Any]]]:
     call = {"index": 0, "id": "1", "type": "function", "function": function}
     return [
         [chunk({"tool_calls": [call]}), chunk({}, "tool_calls")],
-        [*(chunk({"content": text}) for text in ANSWER), chunk({}, "stop")],
+        [*(chunk({"content": text}) for text in ANSWER), chunk({}, reason)],
     ]
 
 
-def _responses_events() -> list[list[dict[str, Any]]]:
-    def done(item: dict[str, Any]) -> dict[str, Any]:
+def _responses_events(status: str = "completed") -> list[list[dict[str, Any]]]:
+    def done(item: dict[str, Any], status: str = "completed") -> dict[str, Any]:
         response = {"id": "r", "object": "response", "created_at": 0, "model": "m"}
-        response |= {"status": "completed", "output": [item], "tools": [], "tool_choice": "auto"}
-        return {"type": "response.completed", "sequence_number": 9, "response": response}
+        response |= {"status": status, "output": [item], "tools": [], "tool_choice": "auto"}
+        if status == "incomplete":
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+        return {"type": f"response.{status}", "sequence_number": 9, "response": response}
 
     call = {"type": "function_call", "id": "f", "call_id": "1", "name": "show", "arguments": "{}"}
     text = {"type": "output_text", "text": "".join(ANSWER), "annotations": []}
-    message = {"type": "message", "id": "m", "role": "assistant", "status": "completed"}
+    message = {"type": "message", "id": "m", "role": "assistant", "status": status}
     message["content"] = [text]
     where = {"output_index": 0, "content_index": 0, "item_id": "m", "sequence_number": 1}
     kind = "response.output_text.delta"
     deltas = [{"type": kind, **where, "delta": delta} for delta in ANSWER]
-    return [[done(call)], [*deltas, done(message)]]
+    return [[done(call)], [*deltas, done(message, status)]]
 
 
-@pytest.mark.parametrize("name", ["chat completions", "responses"])
-async def test_the_shipped_clients_pass_a_phrase_on_before_the_reply_ends(name: str) -> None:
-    gate, opened = asyncio.Event(), asyncio.Event()
+def _shipped(name: str, http: httpx2.AsyncClient) -> OpenAICompatibleClient | OpenAIResponsesClient:
+    options: dict[str, Any] = {"api_key": "k", "base_url": "http://test/v1", "http_client": http}
+    if name == "responses":
+        return OpenAIResponsesClient(**options)
+    return OpenAICompatibleClient(**options)
+
+
+def _replies(turns: list[list[dict[str, Any]]], gate: asyncio.Event, bodies: list[Any]) -> Any:
+    opened = asyncio.Event()
     opened.set()
-    first, second = _chat_events() if name == "chat completions" else _responses_events()
-    replies = [_Server(first, opened), _Server(second, gate)]
-    bodies: list[dict[str, Any]] = []
+    replies = [_Server(turns[0], opened), _Server(turns[1], gate)]
 
     def answer(request: httpx2.Request) -> httpx2.Response:
         bodies.append(json.loads(request.content))
         headers = {"content-type": "text/event-stream"}
         return httpx2.Response(200, headers=headers, stream=replies.pop(0))
 
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(answer)) as http:
-        options: dict[str, Any] = {
-            "api_key": "k",
-            "base_url": "http://test/v1",
-            "http_client": http,
-        }
-        client: Any = (
-            OpenAICompatibleClient(**options)
-            if name == "chat completions"
-            else OpenAIResponsesClient(**options)
-        )
-        early, spoken = await _until_blocked(_loop(client, FakeTool("show")), gate, wait_for=1)
+    return httpx2.MockTransport(answer)
+
+
+@pytest.mark.parametrize("name", ["chat completions", "responses"])
+async def test_the_shipped_clients_pass_a_phrase_on_before_the_reply_ends(name: str) -> None:
+    gate = asyncio.Event()
+    turns = _chat_events() if name == "chat completions" else _responses_events()
+    bodies: list[dict[str, Any]] = []
+    async with httpx2.AsyncClient(transport=_replies(turns, gate, bodies)) as http:
+        loop = _loop(_shipped(name, http), FakeTool("show"))
+        early, spoken = await _until_blocked(loop, gate, wait_for=1)
     assert early == ["Here they are. "]
     assert spoken == ["Here they are. ", "Pick one."]
     assert [body["tool_choice"] for body in bodies] == ["auto", "none"]
+
+
+@pytest.mark.parametrize("name", ["chat completions", "responses", "dropped"])
+async def test_the_shipped_clients_do_not_speak_a_cut_off_end(name: str) -> None:
+    gate = asyncio.Event()
+    gate.set()
+    turns = _responses_events("incomplete") if name == "responses" else _chat_events("length")
+    reason: FinishReason = "length"
+    if name == "dropped":
+        turns[1].pop()
+        reason = "in_progress"
+    async with httpx2.AsyncClient(transport=_replies(turns, gate, [])) as http:
+        loop = _loop(_shipped(name, http), FakeTool("show"))
+        spoken = await _run(loop, reason, "".join(ANSWER))
+    assert spoken == ["Here they are. "]

@@ -40,6 +40,8 @@ with `tool_mode=ToolMode.NATIVE` and `stream=True`, name a tool in `speak_after`
 
 that rests on the provider keeping to `tool_choice="none"`. if one sends a tool call after text that was already spoken, the call is not run. text the model writes in its answer is spoken as it is, so use a model or server that keeps reasoning and tool-call markup out of it.
 
+an answer that is cut off, filtered or dropped is not spoken to its end: phrases that already went out stand, and nothing more follows. a direct answer while tools are on offer has sent none by then, so the visitor hears nothing. `FinalEvent.finish_reason` is then `"length"`, `"content_filter"`, `"error"` or `"in_progress"`, and it is up to the host to say something, such as asking the visitor to try again. a refusal in openai's `refusal` field comes as `"content_filter"` (`"length"` when it was cut off) and is held back the same way.
+
 ## not in the example
 
-real speech, echo, network loss, a run that raises (watch the turn's task), closing a conversation, more than one process per session, and checking who sent an acknowledgement.
+real speech, echo, network loss, saying something when an answer was cut off, a run that raises (watch the turn's task), closing a conversation, more than one process per session, and checking who sent an acknowledgement.

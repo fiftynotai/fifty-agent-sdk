@@ -202,8 +202,10 @@ class SpeechEvent(_EventBase):
     with ``speak_after``, which also decides how early (see
     :mod:`fifty_agent_sdk.loop`, "Speech"). Unlike :class:`TokenEvent` text, a
     phrase is never followed by a tool call. The phrases of a run join to
-    :attr:`FinalEvent.text`, apart from whitespace at its end, unless an
-    :class:`ErrorEvent` comes first.
+    :attr:`FinalEvent.text`, apart from whitespace at its end, with two
+    exceptions: once the answer is known to be incomplete (see
+    :attr:`FinalEvent.finish_reason`) no more are sent, so there may be none,
+    and none come after an :class:`ErrorEvent`.
 
     Attributes:
         event_type: Literal discriminator; always ``"speech"``.

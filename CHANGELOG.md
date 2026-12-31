@@ -4,6 +4,18 @@ All notable changes to `fifty-agent-sdk` are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `AgentLoop(speak_after=...)` spoke the unfinished end of an incomplete answer: "The total is
+  AED", cut off by the output limit, went out as a `SpeechEvent`. Once `finish_reason` is
+  `"length"`, `"content_filter"`, `"error"` or `"in_progress"` (a dropped stream), no more
+  phrases are sent, and none at all if they were waiting for the complete answer. Phrases
+  already sent stand, and tokens, `FinalEvent.text` and `finish_reason` are unchanged.
+  Under `ToolMode.NATIVE` that includes a refusal in OpenAI's `refusal` field, which comes as
+  `"content_filter"` (`"length"` when it was cut off): a host that wants it spoken takes it from
+  the `FinalEvent`.
+
 ## [2.0.0] - 2026-12-31
 
 ### Breaking

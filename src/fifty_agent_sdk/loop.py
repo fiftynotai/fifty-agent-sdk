@@ -335,9 +335,19 @@ Speech
     offered, after a tool that failed, was denied or is not named, in the
     other tool modes, and without ``stream=True``.
 
-    If the provider returns tool calls although a phrase of that reply was
-    sent, they are not run, and the warning ``native_tool_calls_ignored`` is
-    logged. The text after an ``ErrorEvent`` is not sent as speech.
+    An incomplete answer is not spoken to its end. Once its ``finish_reason``
+    is known to be ``"length"``, ``"content_filter"`` or ``"error"``, or its
+    stream ended without one (``"in_progress"``), no more phrases are sent: none
+    at all if they waited for the complete answer. Phrases that already went
+    out cannot be taken back. ``FinalEvent`` still has the whole text and the
+    reason, so a host that wants to say something then can. Under
+    ``ToolMode.NATIVE`` a refusal in OpenAI's ``refusal`` field comes as
+    ``"content_filter"`` (``"length"`` when cut off), so it is held back too.
+
+    If the provider returns tool calls in a reply that is spoken early, after a
+    phrase was sent, or held back because it came with the reason for an
+    incomplete answer, they are not run, and the warning
+    ``native_tool_calls_ignored`` is logged. The text after an ``ErrorEvent`` is not sent as speech.
 """
 
 from __future__ import annotations
@@ -698,6 +708,15 @@ class _StreamedReply:
             close = getattr(chunks, "aclose", None)
             if close is not None:
                 await close()
+
+    @property
+    def ended_incomplete(self) -> bool:
+        """Whether the last chunk read gave a reason for an incomplete answer."""
+        return (
+            self._last is not None
+            and self._last.finish_reason != "in_progress"
+            and self._last.finish_reason in _INCOMPLETE_FINISH_REASONS
+        )
 
     def response(self) -> ChatResponse:
         """The assembled response.
@@ -1354,7 +1373,7 @@ class AgentLoop:
                 request = self._build_request(working, must_answer=must_answer)
                 started = False
                 phrases = Phrases()
-                spoken = False
+                is_answer = False
                 try:
                     llm_t0 = time.perf_counter()
                     if self._stream:
@@ -1386,8 +1405,13 @@ class AgentLoop:
                                 consumer_t0 = time.perf_counter()
                                 yield self._make_event(TokenEvent, sequence_box, text=held)
                                 for phrase in phrases.feed(held) if speak else ():
-                                    spoken = True
-                                    yield self._make_event(SpeechEvent, sequence_box, text=phrase)
+                                    # Also for a phrase that is held back because
+                                    # this chunk says the answer is incomplete.
+                                    is_answer = True
+                                    if not reply.ended_incomplete:
+                                        yield self._make_event(
+                                            SpeechEvent, sequence_box, text=phrase
+                                        )
                                 # The consumer's own time is not the LLM's.
                                 llm_t0 += time.perf_counter() - consumer_t0
                                 held = ""
@@ -1456,9 +1480,9 @@ class AgentLoop:
                 # return.
                 # FR-001 D9: the precedence is mode-gated. Legacy and NATIVE
                 # keep it; an explicit JSON/PROSE loop turns it off (below).
-                # Text that was sent as speech is the answer, so calls that come
-                # with it anyway are not run.
-                run_calls = self._native_precedence and not spoken
+                # A phrase of an answer that is spoken early makes the reply the
+                # answer, so calls that come with it anyway are not run.
+                run_calls = self._native_precedence and not is_answer
                 if run_calls and response.message.tool_calls:
                     try:
                         parsed = self._native_parser.parse(response)
@@ -1496,7 +1520,8 @@ class AgentLoop:
                     # half-native 400. Ignore them and parse the text instead.
                     # Log the count only, never content (§10). Unreachable on
                     # the legacy path, where `_native_precedence` is True and
-                    # nothing is spoken early. NATIVE gets here after speech.
+                    # nothing is spoken early. NATIVE gets here after speech, or
+                    # after a phrase held back as incomplete.
                     _log.warning(
                         "native_tool_calls_ignored",
                         count=len(response.message.tool_calls),
@@ -1628,7 +1653,8 @@ class AgentLoop:
                     tool_final_forced = True
                     continue
 
-                if response.finish_reason in _INCOMPLETE_FINISH_REASONS:
+                incomplete = response.finish_reason in _INCOMPLETE_FINISH_REASONS
+                if incomplete:
                     # BR-034: never the text (§10), only why it stopped.
                     _log.warning(
                         "final_answer_incomplete",
@@ -1643,7 +1669,7 @@ class AgentLoop:
                         deltas = [parsed.content] if parsed.content else []
                     for delta in deltas:
                         yield self._make_event(TokenEvent, sequence_box, text=delta)
-                if self._speak_after is not None:
+                if self._speak_after is not None and not incomplete:
                     for phrase in phrases.finish(parsed.content):
                         yield self._make_event(SpeechEvent, sequence_box, text=phrase)
                 yield self._make_event(
