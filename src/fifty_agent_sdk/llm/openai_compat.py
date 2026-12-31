@@ -647,6 +647,21 @@ def _is_cut(arguments: str | None, finish_reason: FinishReason) -> bool:
     return not arguments and finish_reason in ("length", "content_filter")
 
 
+def _has_refusal(chunk: Any) -> bool:  # noqa: ANN401 - SDK shape is opaque
+    """Whether a streamed chunk carries a piece of a refusal."""
+    choices = getattr(chunk, "choices", None)
+    delta = getattr(choices[0], "delta", None) if choices else None
+    return bool(getattr(delta, "refusal", None))
+
+
+def _refused(finish_reason: FinishReason) -> FinishReason:
+    """The finish reason of an answer that holds a refusal (BR-038).
+
+    Servers send ``"stop"`` with one. A refusal that was cut off stays cut off.
+    """
+    return finish_reason if finish_reason == "length" else "content_filter"
+
+
 def _is_json(text: str) -> bool:
     try:
         json.loads(text)
@@ -921,6 +936,10 @@ class OpenAICompatibleClient(_OpenAIClient):
         call's arguments raises ``"IncompleteToolCall"``, here and in
         :meth:`complete`.
 
+        A refusal (OpenAI's ``refusal`` field) is part of the text, and the
+        terminal reason is then ``"content_filter"``, or ``"length"`` when it
+        was cut off; :meth:`complete` does the same (BR-038).
+
         Non-event-stream responses (BR-021)
             A 200 whose media type is not ``text/event-stream`` (a missing
             ``Content-Type`` included) is read whole before its first chunk
@@ -1020,6 +1039,7 @@ class OpenAICompatibleClient(_OpenAIClient):
             held: ChatResponse | None = None
             usage: Usage | None = None
             calls = _StreamedToolCalls()
+            refused = False
             events = aiter(stream)
             while True:
                 # BR-023: only the openai iterator step is inside this `try`.
@@ -1059,6 +1079,7 @@ class OpenAICompatibleClient(_OpenAIClient):
                 upstream_chunks += 1
                 chunk = self._map_chunk(raw_chunk, model=model)
                 calls.add(raw_chunk)
+                refused = refused or _has_refusal(raw_chunk)
                 if chunk.usage.total_tokens:
                     usage = chunk.usage
                 if held is None and chunk.finish_reason == "in_progress":
@@ -1094,6 +1115,9 @@ class OpenAICompatibleClient(_OpenAIClient):
                     update={
                         "message": held.message.model_copy(update={"tool_calls": tool_calls}),
                         "usage": usage or held.usage,
+                        "finish_reason": _refused(held.finish_reason)
+                        if refused
+                        else held.finish_reason,
                     }
                 )
             elif calls.calls:
@@ -1405,6 +1429,10 @@ class OpenAICompatibleClient(_OpenAIClient):
                     _CUT_TOOL_CALL, context={"model": model, "type": "IncompleteToolCall"}
                 )
             tool_calls = cls._map_tool_calls(raw_calls, model=model)
+            refusal = getattr(sdk_message, "refusal", None)
+            if refusal:
+                content += refusal
+                finish_reason = _refused(finish_reason)
             # BR-023: built inside the `try`, so a field of the wrong JSON type
             # reaches the arm below instead of escaping complete() raw.
             return ChatResponse(
@@ -1606,6 +1634,9 @@ class OpenAICompatibleClient(_OpenAIClient):
             # the terminal chunk (FR-006).
             if delta is not None and delta.content is not None:
                 content = delta.content
+            refusal = getattr(delta, "refusal", None)
+            if refusal:
+                content += refusal
             upstream_finish = choice.finish_reason
             finish_reason: FinishReason
             if upstream_finish is None:

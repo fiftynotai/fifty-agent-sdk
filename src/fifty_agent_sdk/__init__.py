@@ -115,8 +115,10 @@ from fifty_agent_sdk.tools import (
     RefreshSummary,
     Registry,
     Tool,
+    ToolCallContext,
     ToolResult,
     ToolSchema,
+    current_tool_call,
     tool,
 )
 
@@ -199,6 +201,7 @@ __all__ = [
     "TokenEvent",
     "Tool",
     "ToolCall",
+    "ToolCallContext",
     "ToolFailedEvent",
     "ToolMode",
     "ToolNotFound",
@@ -209,6 +212,7 @@ __all__ = [
     "ToolTimeout",
     "Usage",
     "audit_metadata",
+    "current_tool_call",
     "discover_skills",
     "json_mode_template",
     "prose_mode_template",

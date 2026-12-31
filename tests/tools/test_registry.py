@@ -211,6 +211,55 @@ async def test_invoke_timeout_cancels_tool_coroutine() -> None:
     assert slow.cleanup_ran is True
 
 
+class _TimesOutItself:
+    """A Tool with a time limit of its own."""
+
+    name = "own"
+    description = "Runs out of its own time."
+    schema = ToolSchema()
+
+    def __init__(self, message: str | None) -> None:
+        self._message = message
+
+    async def invoke(self, args: dict[str, Any]) -> ToolResult:
+        if self._message is not None:
+            raise TimeoutError(self._message)
+        async with asyncio.timeout(0.01):
+            await asyncio.sleep(60)
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.parametrize("timeout", [30.0, None])
+@pytest.mark.parametrize(
+    ("message", "error"),
+    [
+        ("no reply", "TimeoutError: no reply"),
+        (None, "TimeoutError: a time limit inside the tool ran out"),
+    ],
+)
+async def test_a_tools_own_timeout_is_a_tool_failure(
+    timeout: float | None, message: str | None, error: str
+) -> None:
+    r = Registry()
+    r.register(_TimesOutItself(message))
+    result = await r.invoke("own", {}, timeout=timeout)
+    assert result == ToolResult(output=None, is_error=True, error=error)
+
+
+async def test_a_tool_that_turns_the_cancellation_into_a_timeout_still_hit_the_limit() -> None:
+    class Rewrites(_SlowTool):
+        async def invoke(self, args: dict[str, Any]) -> ToolResult:
+            try:
+                return await super().invoke(args)
+            except asyncio.CancelledError:
+                raise TimeoutError("cancelled") from None
+
+    r = Registry()
+    r.register(Rewrites())
+    with pytest.raises(ToolTimeout, match=r"exceeded timeout of 0\.01s"):
+        await r.invoke("slow", {}, timeout=0.01)
+
+
 # ---------------------------------------------------------------------------
 # invoke — unknown tool
 # ---------------------------------------------------------------------------

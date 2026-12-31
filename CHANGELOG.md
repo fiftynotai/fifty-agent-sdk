@@ -41,8 +41,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `FinalEvent.finish_reason`, and the warning `final_answer_incomplete` when an answer was
   cut off, filtered, or its stream ended without a reason. A streamed turn used to report
   `"stop"` whatever happened. (BR-034)
+- `current_tool_call()` gives a running tool its `ToolCallContext`: `session_id`, `call_id`
+  and `tool_name`. The `call_id` is the one on that call's events, also in a batch. (FR-007)
+- The README shows how to interrupt a run, and what the next one knows. (TD-012)
 
 ### Changed
+- `AgentRunner.run` and `AgentLoop.run` are annotated as returning an `AsyncGenerator`, which
+  they always did, so `contextlib.aclosing(runner.run(...))` type-checks. A subclass that
+  overrides `run` with an `AsyncIterator` annotation has to follow. (TD-012)
 - Keys that the MCP specification does not define are no longer kept on a tool result's
   content blocks. (MG-001)
 - `LLMClient.stream` contract: when the model calls tools, the final chunk carries the
@@ -80,6 +86,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   driver's own error. On SQLite, `BranchInfo.created_at` is timezone-aware UTC, forks list in
   creation order, and audit timestamps with another offset are stored as the same instant.
   (BR-035)
+- A `TimeoutError` a tool raised itself was reported as `tool_timeout_seconds` running out,
+  even with no limit set, and its message was lost. It is an ordinary tool error now: the
+  model reads the tool's message, `Registry.invoke` returns an error `ToolResult` instead of
+  raising `ToolTimeout`, and `after_tool` runs for the call. (BR-037)
+- `OpenAICompatibleClient` dropped a model's refusal, so the run ended with "completion is
+  empty" and the error fallback answer. The refusal is now the answer's text, streamed or
+  not, with `finish_reason="content_filter"` (`"length"` when it was cut off), as with
+  `OpenAIResponsesClient`. Under `ToolMode.JSON` and `ToolMode.PROSE` it is not an envelope,
+  so it still takes the parser retry (on by default), and the run ends with a parser error if
+  that fails too. (BR-038)
 
 ## [1.12.0] - 2026-10-16
 
