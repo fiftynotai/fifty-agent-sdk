@@ -363,15 +363,22 @@ async def test_a_refusal_is_streamed(httpx_mock: HTTPXMock) -> None:
 
 @both
 @pytest.mark.parametrize(
-    "content", [None, [], [{"type": "output_text"}], [{"type": "refusal", "refusal": None}]]
+    ("content", "text"),
+    [
+        (None, ""),
+        ([], ""),
+        ([{"type": "output_text"}], ""),
+        ([{"type": "refusal", "refusal": None}], ""),
+        ([{"type": "output_text", "text": "hi"}, {"type": "output_text"}], "hi"),
+    ],
 )
-async def test_a_message_without_its_text_is_empty_and_not_sent_back(
-    httpx_mock: HTTPXMock, stream: bool, content: Any
+async def test_a_message_that_lacks_text_is_not_sent_back(
+    httpx_mock: HTTPXMock, stream: bool, content: Any, text: str
 ) -> None:
     output = [REASONING, _message("", content=content), _function_call()]
     _reply(httpx_mock, _response(*output), stream=stream, deltas=False)
-    text, last = await _call(_client(), _request(), stream=stream)
-    assert text == ""
+    got, last = await _call(_client(), _request(), stream=stream)
+    assert got == text
     assert last.message.tool_calls
     assert last.message.provider_items is None
 
@@ -417,10 +424,10 @@ FINAL = _message("OK", phase="final_answer")
     ("deltas", "announced", "output", "rest"),
     [
         (
-            [(0, "a"), (1, "OK"), (2, "OK")],
+            [(0, "a"), (1, "OK\n"), (2, "OK\n")],
             [1, 2],
             [_message("a"), {**FINAL, "phase": "commentary"}, FINAL],
-            "\n\nOK",
+            "\n\nOK\n",
         ),
         ([(0, "he")], [], [_message("hello")], ""),
         ([(0, "Hello")], [], [_message("hello!")], ""),
