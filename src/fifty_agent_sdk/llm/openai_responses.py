@@ -170,8 +170,9 @@ class OpenAIResponsesClient(_OpenAIClient):
         ``message.tool_calls``. Text is passed on as the server streams it, and
         what the server does not stream is missing here too, unless no text was
         passed on: then the last chunk carries what :meth:`complete` returns. A
-        message announced as commentary, under the number its text comes with,
-        is held back for the last chunk, or left out if :meth:`complete` would.
+        message announced as commentary before its text, under the number its
+        text comes with, is held back for the last chunk, or left out if
+        :meth:`complete` would.
 
         Args:
             request: The chat request.
@@ -354,7 +355,8 @@ class OpenAIResponsesClient(_OpenAIClient):
         """The output to send back on the next request, or ``None`` for text and calls alone.
 
         Reasoning that came without its encrypted form cannot be sent back,
-        and the items that followed it are refused without it.
+        and the items that followed it are refused without it. Nor can a
+        message that came without its text.
         """
         if self._replay_reasoning is False:
             return None
@@ -362,8 +364,13 @@ class OpenAIResponsesClient(_OpenAIClient):
             item.model_dump(mode="json", by_alias=True, exclude_none=True, exclude_unset=True)
             for item in output
         ]
-        if any(i["type"] == "reasoning" and not i.get("encrypted_content") for i in items):
-            return None
+        for item in items:
+            if item["type"] == "reasoning" and not item.get("encrypted_content"):
+                return None
+            if item["type"] == "message" and not all(
+                "text" in part or "refusal" in part for part in item.get("content") or [{}]
+            ):
+                return None
         return items or None
 
 
@@ -489,7 +496,12 @@ def _unsent(output: list[Any], streamed: list[str], held: list[str]) -> str:
     if final_only:
         due = Counter(map(str.strip, texts))
         due.subtract(map(str.strip, streamed))
-        held = list((Counter(map(str.strip, held)) & due).elements())
+        answers = []
+        for text in held:
+            if due[text.strip()] > 0:
+                due[text.strip()] -= 1
+                answers.append(text)
+        held = answers
     if not streamed:
         return _MESSAGE_SEPARATOR.join(texts or held)
     return "".join(_MESSAGE_SEPARATOR + text for text in held)

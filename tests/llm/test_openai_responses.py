@@ -361,6 +361,28 @@ async def test_a_refusal_is_streamed(httpx_mock: HTTPXMock) -> None:
     assert chunks == ["I ", "can't", ""]
 
 
+@both
+@pytest.mark.parametrize(
+    "content", [None, [], [{"type": "output_text"}], [{"type": "refusal", "refusal": None}]]
+)
+async def test_a_message_without_its_text_is_empty_and_not_sent_back(
+    httpx_mock: HTTPXMock, stream: bool, content: Any
+) -> None:
+    output = [REASONING, _message("", content=content), _function_call()]
+    _reply(httpx_mock, _response(*output), stream=stream, deltas=False)
+    text, last = await _call(_client(), _request(), stream=stream)
+    assert text == ""
+    assert last.message.tool_calls
+    assert last.message.provider_items is None
+
+
+async def test_a_refusal_is_sent_back(httpx_mock: HTTPXMock) -> None:
+    refusal = _message("", content=[{"type": "refusal", "refusal": "I can't"}])
+    _reply(httpx_mock, _response(REASONING, refusal), stream=False)
+    response = await _client().complete(_request())
+    assert response.message.provider_items == [REASONING, refusal]
+
+
 async def test_replay_can_be_turned_off(httpx_mock: HTTPXMock) -> None:
     _reply(httpx_mock, _response(REASONING, _message("a")), stream=False)
     response = await _client(replay_reasoning=False).complete(_request())
@@ -394,6 +416,12 @@ FINAL = _message("OK", phase="final_answer")
 @pytest.mark.parametrize(
     ("deltas", "announced", "output", "rest"),
     [
+        (
+            [(0, "a"), (1, "OK"), (2, "OK")],
+            [1, 2],
+            [_message("a"), {**FINAL, "phase": "commentary"}, FINAL],
+            "\n\nOK",
+        ),
         ([(0, "he")], [], [_message("hello")], ""),
         ([(0, "Hello")], [], [_message("hello!")], ""),
         ([(1, "b")], [], [_message("a"), _message("b"), _function_call()], ""),
@@ -407,8 +435,16 @@ FINAL = _message("OK", phase="final_answer")
         ([(0, "OK"), (1, "OK")], [1], [FINAL, FINAL], "\n\nOK"),
         ([(0, "a"), (1, "OK")], [1], [_message("OK\n", phase="final_answer")], "\n\nOK"),
         ([(1, "OK, checking.")], [1], [_message("a"), COMMENTARY, _function_call()], "a+"),
+        ([(0, "a"), (1, "  OK\n")], [1], [_message("OK", phase="final_answer")], "\n\n  OK\n"),
+        (
+            [(0, "a"), (1, "b"), (2, "c"), (3, "b")],
+            [1, 2, 3],
+            [_message(text, phase="final_answer") for text in "bcb"],
+            "\n\nb\n\nc\n\nb",
+        ),
     ],
     ids=[
+        "answer-and-note-announced-as-commentary",
         "cut-short",
         "other-words",
         "one-without-deltas",
@@ -422,6 +458,8 @@ FINAL = _message("OK", phase="final_answer")
         "same-answer-announced-as-commentary",
         "untrimmed-answer-announced-as-commentary",
         "only-commentary-has-deltas",
+        "spaces-around-an-answer-announced-as-commentary",
+        "answers-announced-as-commentary-in-order",
     ],
 )
 async def test_the_last_chunk_adds_only_what_was_held_back(
@@ -555,6 +593,7 @@ ITEMS = {
     "empty-item": _item(lambda _: {}),
     **{name: _item(change) for name, change in MESSAGES.items()},
 }
+EMPTY_DELTA = {"type": "response.output_text.delta", "output_index": 0, "delta": ""}
 DEPARTURES: dict[str, Departure] = {
     "none": lambda events: events,
     **{f"every-{name}": _each("output_", change) for name, change in NUMBERING.items()},
@@ -597,6 +636,11 @@ DEPARTURES: dict[str, Departure] = {
         e for event in events for e in [event] * (1 + ("item.done" in event["type"]))
     ],
     "others-inside": _others_inside,
+    "empty-deltas": lambda events: [
+        e
+        for event in events
+        for e in ([event, EMPTY_DELTA] if "item.added" in event["type"] else [event])
+    ],
     # The finished text is trimmed, its deltas are not.
     "trimmed": _each(".delta", lambda e: e.update(delta=e["delta"].replace(".", ".\n"))),
 }
