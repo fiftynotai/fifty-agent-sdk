@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
 from typing import Any
@@ -388,101 +389,55 @@ async def test_stopping_early_closes_the_connection(httpx_mock: HTTPXMock) -> No
 
 COMMENTARY = _message("OK, checking.", phase="commentary")
 FINAL = _message("OK", phase="final_answer")
-UNREADABLE = {**COMMENTARY, "content": [{"type": "output_text"}]}
 
 
 @pytest.mark.parametrize(
-    ("deltas", "done", "output", "rest"),
+    ("deltas", "announced", "output", "rest"),
     [
-        ([(0, "he")], [(0, _message("hello"))], [_message("hello")], "llo"),
-        ([(0, "hello")], [], [REASONING, _message("hello")], ""),
-        ([(0, "hello")], [(1, _message("hello"))], [REASONING, _message("hello")], ""),
-        ([(0, "Hello")], [(0, _message("hello!"))], [_message("hello!")], ""),
-        (
-            [(0, "OK, ch"), (0, "ecking."), (1, "OK")],
-            [],
-            [COMMENTARY, FINAL, _function_call()],
-            "+",
-        ),
-        (
-            [(3, "OK, ch"), (4, "O")],
-            [(3, COMMENTARY), (4, FINAL)],
-            [COMMENTARY, FINAL, _function_call()],
-            "K+",
-        ),
-        ([(0, "OK, checking."), (1, "OK")], [(0, COMMENTARY), (1, FINAL)], [COMMENTARY, FINAL], ""),
-        ([(0, "OK, checking."), (1, "OK")], [], [COMMENTARY, FINAL], ""),
-        ([(1, "OK")], [(0, UNREADABLE), (1, FINAL)], [UNREADABLE, FINAL], ""),
-        ([(1, "OK")], [(0, COMMENTARY), (1, FINAL)], [COMMENTARY, FINAL, _function_call()], "+"),
-        ([(1, "a"), (2, "ab")], [], [_message("a"), _message("ab")], ""),
-        ([(0, "he")], [], [_message("hello")], "llo"),
-        ([(1, "b")], [], [_message("a"), _message("b"), _function_call()], "\n\na"),
-        (
-            [(0, "a"), (1, "b")],
-            [],
-            [_message("a"), {**FINAL, "content": _message("b")["content"]}],
-            "",
-        ),
-        ([(0, "O"), (1, "a")], [], [FINAL, _message("ab")], "b"),
-        (
-            [(0, "OK, checking."), (1, "OK")],
-            [(1, COMMENTARY), (2, FINAL)],
-            [COMMENTARY, FINAL, _function_call()],
-            "+",
-        ),
-        (
-            [(4, "x")],
-            [(4, _message("x")), (3, _message("c")), (2, _message("b"))],
-            [],
-            "\n\nb\n\nc",
-        ),
-        ([(0, "a"), (0, "b")], [(0, _message("a")), (1, _message("b"))], [_message("a")], ""),
-        (
-            [(0, "a")],
-            [(0, _message("a")), (0, _message("ab"))],
-            [_message("a"), _message("ab")],
-            "\n\nab",
-        ),
-        ([(0, "OK, checking."), (5, "O")], [], [COMMENTARY, FINAL], ""),
+        ([(0, "he")], [], [_message("hello")], ""),
+        ([(0, "Hello")], [], [_message("hello!")], ""),
+        ([(1, "b")], [], [_message("a"), _message("b"), _function_call()], ""),
+        ([(0, "OK, checking."), (1, "OK")], [0], [COMMENTARY, FINAL, _function_call()], "+"),
+        ([(0, "OK, "), (1, "OK")], [0], [COMMENTARY, FINAL, _function_call()], "\n\nOK, "),
+        ([(0, "OK, checking."), (1, "OK")], [0], [COMMENTARY, FINAL], ""),
+        ([(0, "OK, checking.")], [0], [COMMENTARY, FINAL], "OK"),
+        ([(0, "OK, checking.")], [0], [_function_call()], "OK, checking."),
+        ([(0, "OK"), (1, "OK\n")], [0], [{**FINAL, "phase": "commentary"}, FINAL], ""),
+        ([(0, "a"), (1, "OK")], [1], [_message("a"), FINAL], "\n\nOK"),
+        ([(0, "OK"), (1, "OK")], [1], [FINAL, FINAL], "\n\nOK"),
+        ([(0, "a"), (1, "OK")], [1], [_message("OK\n", phase="final_answer")], "\n\nOK"),
+        ([(1, "OK, checking.")], [1], [_message("a"), COMMENTARY, _function_call()], "a+"),
     ],
     ids=[
         "cut-short",
-        "other-index",
-        "items-disagree",
         "other-words",
+        "one-without-deltas",
         "commentary",
         "commentary-cut-short",
         "commentary-dropped",
-        "commentary-dropped-without-items",
-        "commentary-unreadable",
-        "commentary-without-deltas",
-        "shifted",
-        "cut-short-without-items",
-        "one-without-deltas",
-        "unmarked-beside-final",
-        "unmarked-cut-short",
-        "commentary-other-index",
-        "in-order",
-        "one-index-for-all",
-        "one-index-for-all-items",
-        "commentary-dropped-other-index",
+        "answer-without-deltas",
+        "commentary-missing-from-output",
+        "commentary-in-the-words-of-the-answer",
+        "answer-announced-as-commentary",
+        "same-answer-announced-as-commentary",
+        "untrimmed-answer-announced-as-commentary",
+        "only-commentary-has-deltas",
     ],
 )
-async def test_the_last_chunk_adds_only_what_was_not_streamed(
+async def test_the_last_chunk_adds_only_what_was_held_back(
     httpx_mock: HTTPXMock,
     deltas: list[tuple[int, str]],
-    done: list[tuple[int, Any]],
+    announced: list[int],
     output: list[Any],
     rest: str,
 ) -> None:
-    """``+`` stands for the commentary, which the server announces as such."""
-    prefix = "response.output_"
+    """``+`` stands for the commentary; ``announced`` lists what the server calls that."""
     events: list[dict[str, Any]] = []
     for n, text in deltas:
-        if text.startswith("OK, "):
-            events.append({"type": f"{prefix}item.added", "output_index": n, "item": COMMENTARY})
-        events.append({"type": f"{prefix}text.delta", "output_index": n, "delta": text})
-    events += [{"type": f"{prefix}item.done", "output_index": n, "item": i} for n, i in done]
+        if n in announced:
+            added = {"type": "response.output_item.added", "output_index": n}
+            events.append({**added, "item": COMMENTARY})
+        events.append({"type": "response.output_text.delta", "output_index": n, "delta": text})
     body = _sse(*events, {"type": "response.completed", "response": _response(*output)})
     httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=body)
     _, last = await _call(_client(), _request(), stream=True)
@@ -499,56 +454,160 @@ async def test_a_finished_item_needs_no_index(httpx_mock: HTTPXMock) -> None:
     assert (await _call(_client(), _request(), stream=True))[0] == "hello"
 
 
-# Each entry is one way a compatible server departs from OpenAI's events: the kind of
-# event it changes, and how. The stream must still give the text ``complete()`` gives.
-Change = Callable[[dict[str, Any]], Any]
+# Each entry is one way a compatible server departs from OpenAI's events.
+Events = list[dict[str, Any]]
+Departure = Callable[[Events], Events]
 
 
-def _without(key: str) -> Change:
-    return lambda event: event.pop(key)
+def _each(kind: str, change: Callable[[dict[str, Any]], Any] | None) -> Departure:
+    """Change every event of one kind, or leave them all out."""
+
+    def depart(events: Events) -> Events:
+        for event in events:
+            if kind in event["type"] and change:
+                change(event)
+        return [event for event in events if change or kind not in event["type"]]
+
+    return depart
 
 
-def _index(number: Callable[[int], int]) -> Change:
+def _index(number: Callable[[int], int]) -> Callable[[dict[str, Any]], Any]:
     return lambda event: event.update(output_index=number(event["output_index"]))
 
 
-def _item(change: Callable[[dict[str, Any]], Any]) -> Change:
+def _item(change: Callable[[dict[str, Any]], Any]) -> Callable[[dict[str, Any]], Any]:
     return lambda event: event.update(item=change(event["item"]))
 
 
-NUMBERING = {
-    "no-index": _without("output_index"),
+def _output(change: Callable[[dict[str, Any]], Any]) -> Departure:
+    def depart(events: Events) -> Events:
+        output = events[-1]["response"]["output"]
+        output[:] = [change(i) if i["type"] == "message" else i for i in output]
+        return events
+
+    return depart
+
+
+def _swap(first: str, second: str) -> Departure:
+    """Swap each pair of neighbours of these kinds."""
+
+    def depart(events: Events) -> Events:
+        n = 0
+        while n + 1 < len(events):
+            if first in events[n]["type"] and second in events[n + 1]["type"]:
+                events[n : n + 2] = events[n + 1], events[n]
+                n += 1
+            n += 1
+        return events
+
+    return depart
+
+
+def _announce_next_early(events: Events) -> Events:
+    """Announce each item before the last piece of the message before it."""
+    for n in range(2, len(events)):
+        if "item.added" in events[n]["type"] and ".delta" in events[n - 2]["type"]:
+            events.insert(n - 2, events.pop(n))
+    return events
+
+
+def _announce_again(events: Events) -> Events:
+    """Repeat each announcement after the first piece of its message."""
+    again: Events = []
+    for before, event in itertools.pairwise([{"type": ""}, *events]):
+        again += [event, before] if "item.added" in before["type"] else [event]
+    return again
+
+
+def _others_inside(events: Events) -> Events:
+    """Send each item that follows a message after the first piece of that message."""
+    moved: Events = []
+    piece = 0
+    for event in events:
+        other = event.get("item", {"type": "message"})["type"] != "message"
+        if other and piece:
+            moved.insert(piece, event)
+            piece += 1
+            continue
+        moved.append(event)
+        if ".delta" in event["type"] and ".delta" not in moved[-2]["type"]:
+            piece = len(moved)
+    return moved
+
+
+NUMBERING: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "no-index": lambda event: event.pop("output_index"),
     "one-index": _index(lambda _: 0),
     "later-index": _index(lambda n: n + 1),
     "earlier-index": _index(lambda n: n - 1),
 }
+MESSAGES: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "no-phase": lambda i: {k: v for k, v in i.items() if k != "phase"},
+    "no-content": lambda i: {k: v for k, v in i.items() if k != "content"},
+    "null-content": lambda i: {**i, "content": None},
+    "empty-content": lambda i: {**i, "content": []},
+    "null-text": lambda i: {**i, "content": [{"type": "output_text", "text": None}]},
+}
 ITEMS = {
     **NUMBERING,
-    "no-item": _without("item"),
+    "no-item": lambda event: event.pop("item"),
     "null-item": _item(lambda _: None),
     "empty-item": _item(lambda _: {}),
-    "no-phase": _item(lambda i: {k: v for k, v in i.items() if k != "phase"}),
-    "no-content": _item(lambda i: {k: v for k, v in i.items() if k != "content"}),
-    "null-content": _item(lambda i: {**i, "content": None}),
-    "empty-content": _item(lambda i: {**i, "content": []}),
+    **{name: _item(change) for name, change in MESSAGES.items()},
 }
-DEPARTURES: dict[str, tuple[str, Change | None]] = {
-    "none": ("", None),
-    **{f"every-{name}": ("output_", change) for name, change in NUMBERING.items()},
-    **{f"delta-{name}": (".delta", change) for name, change in NUMBERING.items()},
-    **{f"added-{name}": ("item.added", change) for name, change in ITEMS.items()},
-    **{f"done-{name}": ("item.done", change) for name, change in ITEMS.items()},
-    "no-added": ("item.added", None),
-    "no-done": ("item.done", None),
-    "done-calls-only": ("item.done", lambda e: e.clear() if e["item"]["type"] == "message" else 0),
-    "output-empty": ("completed", lambda e: e["response"].update(output=[])),
-    "output-messages-only": (
+DEPARTURES: dict[str, Departure] = {
+    "none": lambda events: events,
+    **{f"every-{name}": _each("output_", change) for name, change in NUMBERING.items()},
+    **{f"delta-{name}": _each(".delta", change) for name, change in NUMBERING.items()},
+    **{f"added-{name}": _each("item.added", change) for name, change in ITEMS.items()},
+    **{f"done-{name}": _each("item.done", change) for name, change in ITEMS.items()},
+    **{f"output-{name}": _output(change) for name, change in MESSAGES.items()},
+    "added-all-commentary": _each("item.added", _item(lambda i: {**i, "phase": "commentary"})),
+    "added-all-final": _each("item.added", _item(lambda i: {**i, "phase": "final_answer"})),
+    "output-all-final": _output(lambda i: {**i, "phase": "final_answer"}),
+    "output-empty": _each("completed", lambda e: e["response"].update(output=[])),
+    "output-without-reasoning": _each(
         "completed",
         lambda e: e["response"].update(
             output=[i for i in e["response"]["output"] if i["type"] != "reasoning"]
         ),
     ),
+    "null-usage-counts": _each(
+        "completed", lambda e: e["response"].update(usage=dict.fromkeys(e["response"]["usage"]))
+    ),
+    "no-added": _each("item.added", None),
+    "no-done": _each("item.done", None),
+    "no-items": _each("output_item", None),
+    "done-calls-only": lambda events: [
+        e for e in events if "item.done" not in e["type"] or e["item"]["type"] != "message"
+    ],
+    "added-first": lambda events: sorted(events, key=lambda e: "item.added" not in e["type"]),
+    "added-early": _announce_next_early,
+    "added-late": _swap("item.added", ".delta"),
+    "added-again": _announce_again,
+    "added-twice": lambda events: [
+        e for event in events for e in [event] * (1 + ("item.added" in event["type"]))
+    ],
+    "done-early": _swap(".delta", "item.done"),
+    "done-late": _swap("item.done", "item.added"),
+    "done-last": lambda events: sorted(
+        events, key=lambda e: ("item.done" in e["type"]) + 2 * ("completed" in e["type"])
+    ),
+    "done-twice": lambda events: [
+        e for event in events for e in [event] * (1 + ("item.done" in event["type"]))
+    ],
+    "others-inside": _others_inside,
+    # The finished text is trimmed, its deltas are not.
+    "trimmed": _each(".delta", lambda e: e.update(delta=e["delta"].replace(".", ".\n"))),
 }
+OUTPUT_WITHOUT_TEXT = [f"output-{name}" for name in MESSAGES if name != "no-phase"]
+# With these the events do not say which text is commentary, or the output says that none is.
+UNMARKED = (
+    *(f"delta-{name}" for name in NUMBERING),
+    *(f"added-{name}" for name in ITEMS if not name.endswith(("content", "text"))),
+    *("added-all-final", "no-added", "no-items", "added-late"),
+    *("output-no-phase", "output-all-final"),
+)
 NOTE = _message("Let me check.", phase="commentary")
 ANSWER = _message("Done.", phase="final_answer")
 OUTPUTS = {
@@ -556,6 +615,7 @@ OUTPUTS = {
     "reasoning": [REASONING, _message("One.")],
     "two": [REASONING, _message("One."), _message("Two.")],
     "call-between": [_message("One."), _function_call(), _message("Two.")],
+    "calls-between": [_message("One."), *[_function_call()] * 2, _message("Two.")],
     "note-and-answer": [REASONING, NOTE, ANSWER],
     "note-first": [NOTE, ANSWER],
     "note-between": [ANSWER, NOTE, _message("More.", phase="final_answer")],
@@ -573,51 +633,84 @@ OUTPUTS = {
 }
 
 
-def _departing(output: list[Any], departure: str, deltas: str) -> bytes:
-    """The events for ``output``, all changed as the departure says; text split in two."""
-    events: list[dict[str, Any]] = []
-    messages = [n for n, item in enumerate(output) if item["type"] == "message"]
+def _departing(output: list[Any], departure: str, texts: dict[int, str]) -> bytes:
+    """The events for ``output``, with ``texts`` streamed in two pieces each."""
+    events: Events = []
     for n, item in enumerate(output):
         events.append({"type": "response.output_item.added", "output_index": n, "item": item})
-        text = item["content"][0]["text"] if n in messages else ""
-        pieces = [text[:2], text[2:]]
-        if deltas == "none" or (deltas == "none for the first" and n == messages[0]):
-            pieces = []
-        elif deltas == "cut short" and n == messages[-1]:
-            pieces = pieces[:1]
-        kinds = {"type": "response.output_text.delta", "output_index": n}
-        events += [{**kinds, "delta": piece} for piece in pieces if piece]
+        delta = {"type": "response.output_text.delta", "output_index": n}
+        text = texts.get(n, "")
+        events += [{**delta, "delta": piece} for piece in (text[:2], text[2:]) if piece]
         events.append({"type": "response.output_item.done", "output_index": n, "item": item})
     events.append({"type": "response.completed", "response": _response(*output)})
-    events = copy.deepcopy(events)
-    kind, change = DEPARTURES[departure]
-    for event in events:
-        if kind and kind in event["type"]:
-            event.clear() if change is None else change(event)
-    return _sse(*filter(None, events))
+    return _sse(*DEPARTURES[departure](copy.deepcopy(events)))
+
+
+async def _both_ways(
+    mock: HTTPXMock, output: list[Any], departure: str, texts: dict[int, str]
+) -> tuple[list[str], list[str]]:
+    """The messages ``stream()`` gives, and those ``complete()`` gives for ``output``."""
+    content = _departing(output, departure, texts)
+    mock.add_response(headers={"content-type": "text/event-stream"}, content=content)
+    mock.add_response(json=_response(*output))
+    streamed, last = await _call(_client(), _request(), stream=True)
+    text, complete = await _call(_client(), _request(), stream=False)
+    assert last.message.tool_calls == complete.message.tool_calls
+    return [part.strip() for part in streamed.split("\n\n")], text.split("\n\n")
+
+
+def _all_texts(output: list[Any]) -> dict[int, str]:
+    return {n: i["content"][0]["text"] for n, i in enumerate(output) if i["type"] == "message"}
 
 
 @pytest.mark.parametrize("departure", DEPARTURES)
 async def test_one_departure_never_repeats_or_loses_text(
     httpx_mock: HTTPXMock, departure: str
 ) -> None:
-    misnumbered = departure.startswith(("delta-", "every-"))
-    # Unsent text cannot be placed by a wrong number: that takes two departures.
-    kinds = ["all"] if misnumbered else ["all", "cut short", "none for the first", "none"]
-    for (name, output), deltas in itertools.product(OUTPUTS.items(), kinds):
-        content = _departing(output, departure, deltas)
-        httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=content)
-        httpx_mock.add_response(json=_response(*output))
-        streamed, last = await _call(_client(), _request(), stream=True)
-        text, complete = await _call(_client(), _request(), stream=False)
-        got, expected = streamed.split("\n\n"), text.split("\n\n")
-        if misnumbered or departure.startswith(("added-", "no-added")):
-            # Commentary can only be held back when the server says that it is.
-            notes = [i["content"][0]["text"] for i in output if i.get("phase") == "commentary"]
-            if len(got) > len(expected) and notes and notes[0] in got:
-                got.remove(notes[0])
-        assert sorted(got) == sorted(expected), (name, deltas)
-        assert last.message.tool_calls == complete.message.tool_calls
+    for name, output in OUTPUTS.items():
+        texts = _all_texts(output)
+        got, expected = await _both_ways(httpx_mock, output, departure, texts)
+        if not any(item.get("phase") == "commentary" for item in output):
+            assert got == expected, name
+        elif departure in UNMARKED:
+            # Commentary cannot be left out; it must still come once.
+            assert sorted(got) in (sorted(expected), sorted(texts.values())), name
+        else:
+            assert sorted(got) == sorted(expected), name
+
+
+@pytest.mark.parametrize("departure", [d for d in DEPARTURES if d not in OUTPUT_WITHOUT_TEXT])
+async def test_a_server_that_streams_no_text(httpx_mock: HTTPXMock, departure: str) -> None:
+    for name, output in OUTPUTS.items():
+        got, expected = await _both_ways(httpx_mock, output, departure, {})
+        assert got in (expected, [*_all_texts(output).values()] * (departure in UNMARKED)), name
+
+
+@pytest.mark.parametrize("departure", DEPARTURES)
+@pytest.mark.parametrize("cut", ["every-end", "first"])
+async def test_text_that_was_not_streamed_is_not_guessed(
+    httpx_mock: HTTPXMock, departure: str, cut: str
+) -> None:
+    for name, output in OUTPUTS.items():
+        texts = {n: text[:-1] for n, text in _all_texts(output).items()}
+        if cut == "first":
+            texts = _all_texts(output)
+            del texts[min(texts)]
+        got, expected = await _both_ways(httpx_mock, output, departure, texts)
+        if got != expected:  # Not all of it in the last chunk, so only what was streamed.
+            streamed = Counter(text.strip() for text in texts.values())
+            assert not Counter(filter(None, got)) - streamed, name
+
+
+@pytest.mark.parametrize("departure", ["none", "every-one-index", "every-no-index"])
+async def test_the_answer_after_commentary_is_streamed(
+    httpx_mock: HTTPXMock, departure: str
+) -> None:
+    output = [NOTE, ANSWER]
+    content = _departing(output, departure, _all_texts(output))
+    httpx_mock.add_response(headers={"content-type": "text/event-stream"}, content=content)
+    chunks = [chunk.message.content async for chunk in _client().stream(_request())]
+    assert chunks == ["Do", "ne.", ""]
 
 
 async def test_commentary_the_server_does_not_announce_is_sent_once(httpx_mock: HTTPXMock) -> None:
