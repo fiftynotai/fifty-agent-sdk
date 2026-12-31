@@ -279,7 +279,7 @@ loop = AgentLoop(..., stream=True, tool_mode=ToolMode.NATIVE, speak_after=["set_
 
 name the tools after which the model should answer. once a step has called only such tools and all of them succeeded, the next request does not allow tool calls (`tool_choice="none"`), so its phrases go out while the model is still writing. a request that offers no tools is spoken early too, unless `require_tool_before_final` could still reject the answer. both need `ToolMode.NATIVE` and `stream=True`. in every other case the phrases come together once the answer is complete: a direct answer while tools are on offer, an answer after a tool that failed or is not named, json and prose modes, and `stream=False`.
 
-[`examples/live_speech.py`](examples/live_speech.py) is a spoken conversation that can be interrupted, on fakes and without a network. [`examples/live_speech.md`](examples/live_speech.md) lists what a host has to provide.
+[`examples/live_speech.py`](https://github.com/fiftynotai/fifty-agent-sdk/blob/main/examples/live_speech.py) is a spoken conversation that can be interrupted, on fakes and without a network. [`examples/live_speech.md`](https://github.com/fiftynotai/fifty-agent-sdk/blob/main/examples/live_speech.md) lists what a host has to provide.
 
 ### interrupting a run
 
